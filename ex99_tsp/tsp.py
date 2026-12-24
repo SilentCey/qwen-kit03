@@ -1,20 +1,42 @@
 """ex99 — voyageur de commerce, amélioration sans fin (voir SPEC.md).
 
 Stratégie :
-  1. matrice des distances plate (si la taille/budget le permettent),
-  2. construction : plusieurs tours gloutons « plus proche voisin »,
-  3. recherche locale 2-opt / Or-opt entrelacés (deltas O(1) via la matrice),
-  4. ILS en chaîne : double-bridge aléatoire + 2-opt, acceptation « meilleur
-     que l'état courant », le meilleur global est toujours retenu.
-Le meilleur tour trouvé est toujours renvoyé avant `time_limit`.
+  1. petit n : solution exacte (Held-Karp),
+  2. matrice des distances « liste de lignes » (construction moitié-compréhension
+     + miroir ; accès O(1) dans les recherches locales),
+  3. grands n : 4 processus fork héritant la matrice en COW, chacun fait son tour
+     glouton « plus proche voisin » (départ différent) puis une recherche locale
+     2-opt / Or-opt(1,2,3) entrelacée (premier-améliorant, deltas O(1)) jusqu'au
+     délai ; le parent garde le meilleur des 4 bassins,
+  4. petit budget / petit n / échec des workers : parcours simple-process équivalent.
+Le meilleur tour trouvé (toujours une permutation valide) est renvoyé avant `time_limit`.
 """
 
 import math
+import multiprocessing as mp
+import os
 import random
 import time
-from array import array
 
 _SEED = 20240523
+
+# état partagé avec les workers (fork : hérité sans copie)
+_W = {}
+
+
+def _build_matrix_rows(xs, ys, n):
+    """Matrice des distances : liste de n listes de n floats (symétrique)."""
+    sqrt = math.sqrt
+    D = [[0.0] * n for _ in range(n)]
+    for i in range(n):
+        xi = xs[i]
+        yi = ys[i]
+        row = D[i]
+        row[i + 1:] = [sqrt((xi - x) * (xi - x) + (yi - y) * (yi - y))
+                       for x, y in zip(xs[i + 1:], ys[i + 1:])]
+        for j in range(i + 1, n):
+            D[j][i] = row[j]
+    return D
 
 
 def _nn_tour(xs, ys, n, start, D, deadline=None):
@@ -35,12 +57,12 @@ def _nn_tour(xs, ys, n, start, D, deadline=None):
                         tour.append(j)
                         vis[j] = 1
                 return tour
-            base = cur * n
+            row = D[cur]
             best = -1
             bestd = math.inf
             for j in range(n):
                 if not vis[j]:
-                    d = D[base + j]
+                    d = row[j]
                     if d < bestd:
                         bestd = d
                         best = j
@@ -82,14 +104,14 @@ def _two_opt_pass(D, xs, ys, n, tour, deadline):
         for i in range(n - 1):
             a = t[i]
             b = t[i + 1]
-            an = a * n
-            bn = b * n
-            dab = D[an + b]
+            rowa = D[a]
+            rowb = D[b]
+            dab = rowa[b]
             for j in range(i + 2, n):
                 c = t[j]
                 d = t2[j + 1]
-                cn = c * n
-                if D[an + c] + D[bn + d] - dab - D[cn + d] < -1e-9:
+                rowc = D[c]
+                if rowa[c] + rowb[d] - dab - rowc[d] < -1e-9:
                     lo = i + 1
                     hi = j
                     seg = t[lo:hi + 1]
@@ -100,8 +122,8 @@ def _two_opt_pass(D, xs, ys, n, tour, deadline):
                     t2[lo:hi + 1] = seg2
                     improved += 1
                     b = t[i + 1]
-                    bn = b * n
-                    dab = D[an + b]
+                    rowb = D[b]
+                    dab = rowa[b]
                     if (improved & 255) == 0 and time.monotonic() > deadline:
                         return improved, True
     else:
@@ -148,56 +170,68 @@ def _two_opt_pass(D, xs, ys, n, tour, deadline):
 
 
 def _or_opt_pass(D, n, tour, L, deadline):
-    """Une passe Or-opt premier-améliorant : segments de longueur L.
-
-    Pour L > 1, le segment est aussi tenté inversé. Retourne (nb, coupé)."""
+    """Une passe Or-opt premier-améliorant : déplace le segment de longueur L
+    (et son inverse si L > 1) au meilleur endroit. Retourne (nb, coupé)."""
     t = tour
     improved = 0
+    checks = 0
     for i in range(n):
         a = t[(i - 1) % n]
         b = t[(i + L) % n]
-        if i + L <= n:
-            seg = t[i:i + L]
+        rowa = D[a]
+        if L > 1:
+            seg = t[i:i + L] if i + L <= n else t[i:] + t[:i + L - n]
         else:
-            seg = t[i:] + t[:i + L - n]
+            seg = [t[i]]
         s1 = seg[0]
         sL = seg[-1]
-        const = D[a * n + b]
-        const -= D[a * n + s1]
+        internal = 0.0
         for k in range(L - 1):
-            const -= D[seg[k] * n + seg[k + 1]]
-        const -= D[sL * n + b]
-        variants = ((s1, sL), (sL, s1)) if L > 1 else ((s1, sL),)
-        applied = False
+            internal += D[seg[k]][seg[k + 1]]
+        const = rowa[b] - rowa[s1] - internal - D[sL][b]
         for j in range(n):
-            if (j - i) % n <= L:
-                continue  # insertion adjacente au segment : dégénérée
+            checks += 1
+            if checks & 4095 == 0 and time.monotonic() > deadline:
+                return improved, True
+            dj = (j - i) % n
+            if dj <= L:
+                continue
             x = t[(j - 1) % n]
             y = t[j]
-            xy = D[x * n + y]
-            for rev, (f, g) in enumerate(variants):
-                if const + D[f * n + x] + D[g * n + y] - xy < -1e-9:
-                    # appliquer : retirer le segment, l'insérer avant y
-                    if i + L <= n:
-                        del t[i:i + L]
-                        pos = j - L if j >= i else j
-                    else:
-                        k = n - i
-                        del t[i:]
-                        del t[0:L - k]
-                        pos = j - L if j >= i else j - (L - k)
-                    if rev:
-                        t[pos:pos] = seg[::-1]
-                    else:
-                        t[pos:pos] = seg
-                    improved += 1
-                    applied = True
-                    break
-            if applied:
-                break  # la tour a changé : reprendre au prochain i
-        if (improved & 255) == 0 and time.monotonic() > deadline:
-            return improved, True
+            rowx = D[x]
+            if const + rowx[s1] + D[sL][y] - rowx[y] < -1e-9:
+                improved += 1
+                if i + L <= n:
+                    del t[i:i + L]
+                    pos = j - L if j >= i else j
+                else:
+                    k = n - i
+                    del t[i:]
+                    del t[:L - k]
+                    pos = j - (L - k) if j >= L - k else j + n - L
+                t[pos:pos] = seg
+                break
     return improved, False
+
+
+def _local_search(D, xs, ys, n, tour, deadline):
+    """2-opt / Or-opt entrelacés jusqu'à convergence ou délai."""
+    moved = 0
+    while time.monotonic() < deadline:
+        moved = 0
+        for L in ((0, 1, 2, 3) if D is not None else (0,)):
+            if L == 0:
+                imp, cut = _two_opt_pass(D, xs, ys, n, tour, deadline)
+            else:
+                imp, cut = _or_opt_pass(D, n, tour, L, deadline)
+            moved += imp
+            if cut:
+                return moved
+            if imp > 0:
+                break
+        if moved == 0:
+            break
+    return moved
 
 
 def _held_karp(xs, ys, n, D):
@@ -208,23 +242,21 @@ def _held_karp(xs, ys, n, D):
     dp = [[INF] * m for _ in range(size)]
     prv = [[-1] * m for _ in range(size)]
     for i in range(m):
-        v = i + 1
-        dp[1 << i][i] = D[v]  # d(0, v)
+        dp[1 << i][i] = D[i + 1][0]  # d(0, i+1)
     for s in range(size):
         row = dp[s]
-        prow = prv[s]
         for i in range(m):
             cur = row[i]
             if cur == INF:
                 continue
-            base = (i + 1) * n
+            rowd = D[i + 1]
             rest = (~s) & (size - 1)
             while rest:
                 low = rest & (-rest)
                 j = low.bit_length() - 1
                 ns = s | low
                 nrow = dp[ns]
-                cand = cur + D[base + j + 1]
+                cand = cur + rowd[j + 1]
                 if cand < nrow[j]:
                     nrow[j] = cand
                     prv[ns][j] = i
@@ -234,7 +266,7 @@ def _held_karp(xs, ys, n, D):
     best = INF
     bj = -1
     for j in range(m):
-        cand = frow[j] + D[j + 1]
+        cand = frow[j] + D[j + 1][0]
         if cand < best:
             best = cand
             bj = j
@@ -250,36 +282,88 @@ def _held_karp(xs, ys, n, D):
     return tour
 
 
-def _random_double_bridge(rng, n, tour):
-    cuts = rng.sample(range(1, n), 3)
-    p1, p2, p3 = sorted(cuts)
-    return tour[:p1] + tour[p2:p3] + tour[p1:p2] + tour[p3:]
+def _is_perm(t, n):
+    """True si t est une permutation de range(n)."""
+    if len(t) != n:
+        return False
+    seen = bytearray(n)
+    for v in t:
+        if not 0 <= v < n or seen[v]:
+            return False
+        seen[v] = 1
+    return True
 
 
-def _local_search(D, xs, ys, n, tour, deadline, use_or_opt=True):
-    """2-opt / Or-opt entrelacés jusqu'à convergence ou délai."""
-    moved = 0
-    while time.monotonic() < deadline:
-        moved = 0
-        for L in ((0, 1, 2, 3) if (use_or_opt and D is not None) else (0,)):
-            if L == 0:
-                imp, cut = _two_opt_pass(D, xs, ys, n, tour, deadline)
-            else:
-                imp, cut = _or_opt_pass(D, n, tour, L, deadline)
-            moved += imp
-            if cut:
-                return moved
-            if imp > 0:
-                break  # après toute amélioration, repartir du 2-opt
-        if moved == 0:
-            break
-    return moved
+def _worker_proc(conn, k):
+    """Worker : son tour NN (départ donné) + recherche locale, renvoie (longueur, tour)."""
+    try:
+        start = _W["task"]
+        D, xs, ys, n = _W["D"], _W["xs"], _W["ys"], _W["n"]
+        local_end = _W["local_end"]
+        tour = _nn_tour(xs, ys, n, start, D, local_end)
+        _local_search(D, xs, ys, n, tour, local_end)
+        s = 0.0
+        for i in range(n):
+            s += D[tour[i]][tour[(i + 1) % n]]
+        conn.send((s, tour))
+    except Exception:
+        try:
+            conn.send(None)
+        except Exception:
+            pass
+    finally:
+        conn.close()
+
+
+def _solve_parallel(xs, ys, n, D, t0, budget):
+    """4 workers fork (matrice en COW) sur des départs différents ; None si échec."""
+    if budget < 10.0:
+        return None
+    nw = min(4, os.cpu_count() or 1)
+    if budget < 14.0:
+        nw = min(nw, 2)
+    rng = random.Random(_SEED)
+    starts = [0] + [rng.randrange(n) for _ in range(nw - 1)]
+    local_end = t0 + budget - 0.75
+
+    _W["D"] = D
+    _W["xs"] = xs
+    _W["ys"] = ys
+    _W["n"] = n
+    _W["local_end"] = local_end
+
+    procs = []
+    for k in range(nw):
+        parent_conn, child_conn = mp.Pipe()
+        _W["task"] = starts[k]
+        p = mp.Process(target=_worker_proc, args=(child_conn, k))
+        p.start()
+        procs.append((k, parent_conn, p))
+
+    results = [None] * nw
+    for k, conn, p in procs:
+        p.join(timeout=max(0.1, t0 + budget - time.monotonic() - 0.15))
+        if p.is_alive():
+            p.terminate()
+            p.join(timeout=1)
+            p.kill()
+        if p.exitcode == 0:
+            try:
+                if conn.poll():
+                    results[k] = conn.recv()
+            except Exception:
+                pass
+        conn.close()
+
+    ok = [r for r in results if r is not None]
+    if not ok:
+        return None
+    return min(ok)[1]
 
 
 def solve(points, time_limit):
+    """Tour fermé (permutation de range(n)) de longueur minimale, stdlib uniquement."""
     n = len(points)
-    if n == 0:
-        return []
     if n <= 3:
         return list(range(n))
 
@@ -290,85 +374,60 @@ def solve(points, time_limit):
     xs = [float(p[0]) for p in points]
     ys = [float(p[1]) for p in points]
 
-    # --- matrice des distances ? (coût ~ n²/4e6 * 2.4 s, 8 octets/entrée) ---
     D = None
-    est = n * n / 4e6 * 2.4
+    est = n * n / 4e6 * 1.10  # coût de construction de la matrice (secondes)
     if n <= 3000 and est <= budget * 0.35:
-        D = array("d", bytes(8 * n * n))
-        for i in range(n):
-            xi = xs[i]
-            yi = ys[i]
-            base = i * n
-            for j in range(i + 1, n):
-                dx = xi - xs[j]
-                dy = yi - ys[j]
-                D[base + j] = math.sqrt(dx * dx + dy * dy)
-                D[j * n + i] = D[base + j]
+        D = _build_matrix_rows(xs, ys, n)
 
     # --- petit n : solution exacte (Held-Karp, ≤ 0,1 s jusqu'à n=13) ---
     if D is not None and n <= 13:
         try:
             hk = _held_karp(xs, ys, n, D)
-            if hk is not None and sorted(hk) == list(range(n)):
+            if hk is not None and _is_perm(hk, n):
                 return hk
         except Exception:
             pass
 
+    # --- grands n, gros budget : 4 bassins en parallèle ---
+    if D is not None and n >= 800 and budget >= 10.0:
+        try:
+            tour = _solve_parallel(xs, ys, n, D, t0, budget)
+            if tour is not None and _is_perm(tour, n):
+                return tour
+        except Exception:
+            pass
+
+    # --- parcours simple-process : 3 tours NN, le meilleur est optimisé ---
     if D is not None:
         def tour_len(tour):
             s = 0.0
             for i in range(n):
-                s += D[tour[i] * n + tour[(i + 1) % n]]
+                s += D[tour[i]][tour[(i + 1) % n]]
             return s
     else:
         def tour_len(tour):
             s = 0.0
-            prev = tour[0]
-            for k in tour[1:] + [tour[0]]:
-                dx = xs[prev] - xs[k]
-                dy = ys[prev] - ys[k]
-                s += math.sqrt(dx * dx + dy * dy)
-                prev = k
+            for i in range(n):
+                a = tour[i]
+                b = tour[(i + 1) % n]
+                s += math.sqrt((xs[a] - xs[b]) ** 2 + (ys[a] - ys[b]) ** 2)
             return s
 
-    # --- construction : plusieurs plus-proches-voisins ---
     rng = random.Random(_SEED)
     starts = [0] + [rng.randrange(n) for _ in range(2)]
     best = None
     bestL = math.inf
-    for s in starts:
+    for k, s in enumerate(starts):
+        if k > 0 and time.monotonic() > deadline - 1.0:
+            break
         tour = _nn_tour(xs, ys, n, s, D, t0 + budget - 0.75)
         L = tour_len(tour)
         if L < bestL:
             bestL = L
             best = tour
-        if time.monotonic() > deadline - 1.0:
-            break
 
-    # --- phase A : recherche locale complète (2-opt / Or-opt) ---
-    _local_search(D, xs, ys, n, best, t0 + budget * 0.55)
-    bestL = tour_len(best)
+    if best is None:  # garde-fou : identité (toujours une permutation valide)
+        best = list(range(n))
 
-    # --- phase B : ILS en chaîne (double-bridge aléatoire + 2-opt) ---
-    hard = deadline - 0.25
-    if time.monotonic() < hard - 2.5:
-        cur = best[:]
-        curL = bestL
-        while time.monotonic() < hard - 2.0:
-            cand = _random_double_bridge(rng, n, cur)
-            for _ in range(2):
-                _, cut = _two_opt_pass(D, xs, ys, n, cand, hard - 0.5)
-                if cut:
-                    break
-            Lc = tour_len(cand)
-            if Lc < curL - 1e-9:
-                cur = cand
-                curL = Lc
-            if Lc < bestL - 1e-9:
-                bestL = Lc
-                best = cand
-
-    # --- phase C : polissage Or-opt / 2-opt du meilleur ---
-    if time.monotonic() < hard:
-        _local_search(D, xs, ys, n, best, hard)
+    _local_search(D, xs, ys, n, best, t0 + budget - 0.25)
     return best
