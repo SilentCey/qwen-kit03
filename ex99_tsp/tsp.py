@@ -417,8 +417,8 @@ def _worker_proc(conn, k):
             _local_search(D, xs, ys, n, tour, local_end)
         elif recipe == "tol":
             tour = _nn_tour(xs, ys, n, start, D, local_end)
-            # bruit (niveau 9) intégré à la boucle de niveaux
-            _local_search(D, xs, ys, n, tour, local_end, noise=task["noise"])
+            # bruit + snapshot du meilleur état (les transitoires comptent)
+            tour = _noise_search(D, xs, ys, n, tour, local_end, task["noise"])
         elif recipe == "shuffle":
             tour = _nn_tour(xs, ys, n, start, D, local_end)
             _local_search(D, xs, ys, n, tour, local_end,
@@ -442,6 +442,46 @@ def _worker_proc(conn, k):
         conn.close()
 
 
+def _noise_search(D, xs, ys, n, tour, deadline, noise):
+    """Boucle de niveaux avec passe « bruit » + snapshot du meilleur état :
+    à chaque passe qui bouge (et à la coupure de délai) on mesure la longueur
+    et on garde la copie du meilleur — un transitoire de la trajectoire
+    (souvent meilleur que l'état final) n'est jamais perdu."""
+    nL, nscale, nsingle = noise
+    best = tour[:]
+    bestL = _tour_len_D(D, tour)
+
+    def _snapshot():
+        nonlocal best, bestL
+        cur = _tour_len_D(D, tour)
+        if cur < bestL:
+            best = tour[:]
+            bestL = cur
+
+    while time.monotonic() < deadline:
+        moved = 0
+        for L in (0, 1, 2, 3):
+            if L == 0:
+                imp, cut = _two_opt_pass(D, xs, ys, n, tour, deadline)
+            elif L == nL:
+                imp, cut = _or_opt_pass(D, n, tour, L, deadline,
+                                        noise_scale=nscale,
+                                        single_variant=nsingle)
+            else:
+                imp, cut = _or_opt_pass(D, n, tour, L, deadline)
+            moved += imp
+            if cut:
+                _snapshot()
+                return best
+            if imp > 0:
+                _snapshot()
+                break
+        if moved == 0:
+            break
+    _snapshot()
+    return best
+
+
 def _solve_parallel(xs, ys, n, D, t0, budget):
     """4 workers fork (matrice en COW) avec 4 recettes différentes :
     standard, ILS, 2-opt mélangé, double NN ; le meilleur gagne. None si échec."""
@@ -456,13 +496,14 @@ def _solve_parallel(xs, ys, n, D, t0, budget):
     r3 = rng.randrange(n)
     r4 = rng.randrange(n)
     recipes = [
-        # 4 workers « bruit » au niveau 2/3 (structure de boucle identique à
-        # la version try=3, la meilleure), intensités différentes :
-        # L=2 × 1.0 (try=3 exacte), L=2 × 1.5, L=2 × 0.6, L=3 × 1.0
+        # 4 workers = recette try=3 exacte (bruit L=2, seuil = arête interne,
+        # variante simple) sur les 4 mêmes départs ; le snapshot du meilleur
+        # état ne peut que faire mieux (trajectoire identique, capture plus
+        # fine des transitoires).
         {"recipe": "tol", "start": 0, "noise": (2, 1.0, True)},
-        {"recipe": "tol", "start": r1, "noise": (2, 1.5, True)},
-        {"recipe": "tol", "start": r2, "noise": (2, 0.6, True)},
-        {"recipe": "tol", "start": r3, "noise": (3, 1.0, True)},
+        {"recipe": "tol", "start": r1, "noise": (2, 1.0, True)},
+        {"recipe": "tol", "start": r2, "noise": (2, 1.0, True)},
+        {"recipe": "tol", "start": r3, "noise": (2, 1.0, True)},
     ]
     recipes = recipes[:nw]
     local_end = t0 + budget - 0.75
