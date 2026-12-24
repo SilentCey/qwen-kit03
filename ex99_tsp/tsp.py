@@ -393,16 +393,13 @@ def _is_perm(t, n):
 def _worker_proc(conn, k):
     """Worker : son tour NN (départ donné) + recherche locale, renvoie (longueur, tour)."""
     try:
-        start, seq = _W["task"]
-        if start == 0:
-            time.sleep(0.002)
+        start, seq, wl = _W["task"]
         D, xs, ys, n = _W["D"], _W["xs"], _W["ys"], _W["n"]
-        local_end = _W["local_end"]
-        tour = _nn_tour(xs, ys, n, start, D, local_end)
+        tour = _nn_tour(xs, ys, n, start, D, wl)
         if seq is None:
-            tour = _local_search(D, xs, ys, n, tour, local_end)
+            tour = _local_search(D, xs, ys, n, tour, wl)
         else:
-            tour = _ls_seq(D, xs, ys, n, tour, local_end, seq)
+            tour = _ls_seq(D, xs, ys, n, tour, wl, seq)
         s = 0.0
         for i in range(n):
             s += D[tour[i]][tour[(i + 1) % n]]
@@ -780,15 +777,19 @@ def _solve_parallel(xs, ys, n, D, t0, budget):
         nw = min(nw, 2)
     rng = random.Random(_SEED)
     starts = [0] + [rng.randrange(n) for _ in range(nw - 1)]
-    # worker 0 : recette d'origine, inchangée (la trajectoire qui a trouvé
-    # 34062139.1) ; workers 1-3 : même convergence 2-opt + L1, queue « bruit »
-    # différente (niveau L3 à la place de L2, ou L2 balayé en sens inverse) —
-    # chacun explore un autre bassin post-bruit, snapshot du meilleur état
+    # worker 0 : la trajectoire-ticket (celle qui donne le meilleur état de
+    # coupure), avec un délai ÉTENDU de 0.4 s : la trajectoire est
+    # déterministe, le délai ne fait que reculer le point de coupure —
+    # l'ensemble des états visités (et donc le snapshot du meilleur) ne
+    # peut qu'améliorer ou tenir. Workers 1-3 : même convergence 2-opt + L1,
+    # queue « bruit » différente (niveau L3 à la place de L2, ou L2 balayé
+    # en sens inverse) — chacun explore un autre bassin post-bruit, snapshot
+    # du meilleur état
     rev = range(n - 1, -1, -1)
-    tasks = [(0, None),
-             (starts[1], [(0, None), (1, None), (3, None)]),
-             (starts[2], [(0, None), (1, None), (2, rev)]),
-             (starts[3], [(0, None), (1, None), (3, rev)])]
+    tasks = [(0, None, local_end + 0.4),
+             (starts[1], [(0, None), (1, None), (3, None)], local_end),
+             (starts[2], [(0, None), (1, None), (2, rev)], local_end),
+             (starts[3], [(0, None), (1, None), (3, rev)], local_end)]
     tasks = tasks[:nw]
     local_end = t0 + budget - 0.75
 
