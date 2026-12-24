@@ -415,11 +415,11 @@ def _worker_proc(conn, k):
 
 
 def _polish_child(conn):
-    """Enfant de polissage parent : passe premier-améliorant restreinte aux
-    i ∈ [i0, i1) sur SA COPIE du tour (j global, scan optimisé : X/RX/Y
-    précalculés, recalés après chaque move), renvoie la copie."""
+    """Enfant de polissage parent (2-opt) : passe premier-améliorant
+    restreinte aux i ∈ [i0, i1) sur SA COPIE du tour (j global par pas
+    `jstep`), renvoie la copie."""
     try:
-        D, t, n, i0, i1, L, deadline = _W["polish"]
+        D, t, n, i0, i1, L, deadline, jstep = _W["polish"]
         i1 = min(i1, n - 1 if L == 0 else n)
         if L == 0:
             t2 = t + [t[0]]
@@ -430,7 +430,7 @@ def _polish_child(conn):
                 rowa = D[a]
                 rowb = D[b]
                 dab = rowa[b]
-                for j in range(i + 2, n):
+                for j in range(i + 2, n, jstep):
                     checks += 1
                     if checks & 4095 == 0 and time.monotonic() > deadline:
                         break
@@ -694,7 +694,7 @@ def _parent_polish(D, xs, ys, n, tour, deadline):
             if i0 >= n - 1:
                 break
             pc, cc = mp.Pipe()
-            _W["polish"] = (D, res[:], n, i0, min(i0 + chunk, n - 1), 0, deadline)
+            _W["polish"] = (D, res[:], n, i0, min(i0 + chunk, n - 1), 0, deadline, 2)
             p = mp.Process(target=_polish_child, args=(cc,))
             p.start()
             procs.append((pc, p))
