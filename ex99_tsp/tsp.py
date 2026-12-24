@@ -234,16 +234,24 @@ def _local_search(D, xs, ys, n, tour, deadline):
     meilleur état visité (snapshot) — un transitoire de la trajectoire (souvent
     meilleur que l'état final, coupé au milieu d'une passe bruit) n'est
     jamais perdu ; les passes et leur ordre sont strictement inchangés."""
+    def _cur():
+        s = 0.0
+        if D is not None:
+            for i in range(n):
+                s += D[tour[i]][tour[(i + 1) % n]]
+        else:
+            for i in range(n):
+                a = tour[i]
+                b = tour[(i + 1) % n]
+                s += math.hypot(xs[a] - xs[b], ys[a] - ys[b])
+        return s
+
     best = tour[:]
-    bestL = 0.0
-    for i in range(n):
-        bestL += D[tour[i]][tour[(i + 1) % n]]
+    bestL = _cur()
 
     def _snap():
         nonlocal best, bestL
-        cur = 0.0
-        for i in range(n):
-            cur += D[tour[i]][tour[(i + 1) % n]]
+        cur = _cur()
         if cur < bestL:
             best = tour[:]
             bestL = cur
