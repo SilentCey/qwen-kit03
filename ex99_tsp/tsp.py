@@ -506,7 +506,7 @@ def _parent_polish(D, xs, ys, n, tour, deadline):
         return s
 
     res = tour
-    for L, rounds in ((0, 1), (1, 2), (2, 1)):
+    for L, rounds in ((0, 1), (1, 2), (2, 2)):
         for _ in range(rounds):
             if time.monotonic() > deadline - 0.05:
                 return res
@@ -639,10 +639,10 @@ def solve(points, time_limit):
                 # parent a ~2 s de marge et les 4 cœurs sont libres :
                 # polissage PARALLÈLE (3 enfants, chunks d'i disjoints, j
                 # global, premier-améliorant ; la meilleure copie gagne à
-                # chaque round) : 2-opt complet, puis L1 sur 2 rounds
-                # (~50 % des i soignés à fond), puis L2 si le délai le
-                # permet. Monotone (seuls les Δ < 0 sont acceptés)
-                pdl = t0 + float(time_limit) - 0.5
+                # chaque round) : 2-opt complet, L1 sur 2 rounds, L2 sur
+                # 2 rounds (coupé par le délai). Monotone (seuls les
+                # Δ < 0 sont acceptés)
+                pdl = t0 + float(time_limit) - 0.3
                 tour2 = _parent_polish(D, xs, ys, n, tour, pdl)
                 if _is_perm(tour2, n):
                     return tour2
