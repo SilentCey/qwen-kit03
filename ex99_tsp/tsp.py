@@ -208,59 +208,61 @@ def _or_opt_pass(D, n, tour, L, deadline, tol=-1e-9, noise_scale=0.0,
     t = tour
     improved = 0
     checks = 0
-    for i in range(n):
-        a = t[(i - 1) % n]
-        b = t[(i + L) % n]
-        rowa = D[a]
-        if L > 1:
-            seg = t[i:i + L] if i + L <= n else t[i:] + t[:i + L - n]
-        else:
-            seg = [t[i]]
-        s1 = seg[0]
-        sL = seg[-1]
-        const = rowa[b] - rowa[s1] - D[sL][b]
-        if noise_scale > 0:
-            seglen = 0.0
-            for k in range(L - 1):
-                seglen += D[seg[k]][seg[k + 1]]
-            limit = noise_scale * seglen
-        else:
-            limit = tol
-        if single_variant:
-            variants = ((s1, sL),)
-        else:
-            variants = ((s1, sL), (sL, s1)) if L > 1 else ((s1, sL),)
-        for j in range(n):
-            if jstep > 1 and j % jstep:
-                continue
-            checks += 1
-            if checks & 4095 == 0 and time.monotonic() > deadline:
-                return improved, True
-            dj = (j - i) % n
-            if dj <= L:
-                continue
-            x = t[(j - 1) % n]
-            y = t[j]
-            rowx = D[x]
-            applied = False
-            for rev, (f, g) in enumerate(variants):
-                if const + rowx[f] + D[g][y] - rowx[y] < limit:
-                    if i + L <= n:
-                        del t[i:i + L]
-                        pos = j - L if j >= i else j
-                    else:
-                        k = n - i
-                        del t[i:]
-                        del t[:L - k]
-                        pos = j - (L - k) if j >= L - k else j + n - L
-                    t[pos:pos] = seg if not rev else seg[::-1]
-                    improved += 1
-                    applied = True
+    sweeps = 8 if max_moves is not None else 1
+    for _ in range(sweeps):
+        for i in range(n):
+            a = t[(i - 1) % n]
+            b = t[(i + L) % n]
+            rowa = D[a]
+            if L > 1:
+                seg = t[i:i + L] if i + L <= n else t[i:] + t[:i + L - n]
+            else:
+                seg = [t[i]]
+            s1 = seg[0]
+            sL = seg[-1]
+            const = rowa[b] - rowa[s1] - D[sL][b]
+            if noise_scale > 0:
+                seglen = 0.0
+                for k in range(L - 1):
+                    seglen += D[seg[k]][seg[k + 1]]
+                limit = noise_scale * seglen
+            else:
+                limit = tol
+            if single_variant:
+                variants = ((s1, sL),)
+            else:
+                variants = ((s1, sL), (sL, s1)) if L > 1 else ((s1, sL),)
+            for j in range(n):
+                if jstep > 1 and j % jstep:
+                    continue
+                checks += 1
+                if checks & 4095 == 0 and time.monotonic() > deadline:
+                    return improved, True
+                dj = (j - i) % n
+                if dj <= L:
+                    continue
+                x = t[(j - 1) % n]
+                y = t[j]
+                rowx = D[x]
+                applied = False
+                for rev, (f, g) in enumerate(variants):
+                    if const + rowx[f] + D[g][y] - rowx[y] < limit:
+                        if i + L <= n:
+                            del t[i:i + L]
+                            pos = j - L if j >= i else j
+                        else:
+                            k = n - i
+                            del t[i:]
+                            del t[:L - k]
+                            pos = j - (L - k) if j >= L - k else j + n - L
+                        t[pos:pos] = seg if not rev else seg[::-1]
+                        improved += 1
+                        applied = True
+                        break
+                if applied:
+                    if max_moves is not None and improved >= max_moves:
+                        return improved, False
                     break
-            if applied:
-                if max_moves is not None and improved >= max_moves:
-                    return improved, False
-                break
     return improved, False
 
 
@@ -518,14 +520,15 @@ def _solve_parallel(xs, ys, n, D, t0, budget):
     r7 = rng.randrange(n)
     r8 = rng.randrange(n)
     recipes = [
-        # 4 workers : bruit Or-opt L=2 DÉTERMINISTE (seuil = arête interne,
-        # arrêt après exactement 1500 moves — l'état final ne dépend plus de
-        # la coupure au délai, il est reproductible et balayable) ;
-        # réparation 2-opt + Or-opt L=1 entre les coups, snapshot du meilleur
-        {"recipe": "tol", "start": 0, "noise": (2, 1.0, True, 1, 1500)},
-        {"recipe": "tol", "start": r1, "noise": (2, 1.0, True, 1, 1500)},
-        {"recipe": "tol", "start": r2, "noise": (2, 1.0, True, 1, 1500)},
-        {"recipe": "tol", "start": r3, "noise": (2, 1.0, True, 1, 1500)},
+        # 4 workers : bruit Or-opt L=2 DÉTERMINISTE (seuil = scale × arête
+        # interne, arrêt après exactement N moves — l'état final ne dépend
+        # plus de la coupure au délai) ; chaque worker balance une cellule
+        # (N, scale) différente de la grille, réparation 2-opt + Or-opt L=1
+        # entre les coups, snapshot du meilleur état
+        {"recipe": "tol", "start": 0, "noise": (2, 1.0, True, 1, 1000)},
+        {"recipe": "tol", "start": r1, "noise": (2, 1.0, True, 1, 2000)},
+        {"recipe": "tol", "start": r2, "noise": (2, 1.0, True, 1, 2500)},
+        {"recipe": "tol", "start": r3, "noise": (2, 2.0, True, 1, 1500)},
     ]
     recipes = recipes[:nw]
     local_end = t0 + budget - 0.75
