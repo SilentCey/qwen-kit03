@@ -429,6 +429,20 @@ def _worker_proc(conn, k):
             tour = _nn_tour(xs, ys, n, start, D, local_end)
             # bruit + snapshot du meilleur état (les transitoires comptent)
             tour = _noise_search(D, xs, ys, n, tour, local_end, task["noise"])
+        elif recipe == "ils3":
+            tour = _nn_tour(xs, ys, n, start, D, local_end)
+            # convergence 2-opt+L1 seule (~9 s : le point fixe de la famille
+            # qui abrite 34062139.1), puis ILS kick + réparation faible
+            dl = local_end - 8.5
+            while time.monotonic() < dl:
+                imp, cut = _two_opt_pass(D, xs, ys, n, tour, dl)
+                if cut:
+                    break
+                if imp == 0:
+                    imp2, cut2 = _or_opt_pass(D, n, tour, 1, dl)
+                    if cut2 or imp2 == 0:
+                        break
+            tour = _ils3(D, xs, ys, n, tour, local_end, _SEED + 900 + k)
         elif recipe == "tol2":
             # deux trajectoires bruitées consécutives (départs A puis B) :
             # le double de bassins explorés, snapshot du meilleur des deux
@@ -502,6 +516,29 @@ def _noise_search(D, xs, ys, n, tour, deadline, noise):
     return best
 
 
+def _ils3(D, xs, ys, n, tour, deadline, seed):
+    """ILS : coup de pied = 2 reversals de sous-chaines aléatoires (200-400
+    villes), réparation FAIBLE = 2 passes 2-opt + 1 passe Or-opt L=1 (la
+    famille 2-opt+L1, celle qui abrite l'état 34062139.1) ; snapshot du
+    meilleur état ; retour au meilleur si la trajectoire dérive de > 2 %."""
+    rng = random.Random(seed)
+    best = tour[:]
+    bestL = _tour_len_D(D, tour)
+    while time.monotonic() < deadline:
+        _perturb_subpath(tour, n, rng, rng.randint(200, 400))
+        _perturb_subpath(tour, n, rng, rng.randint(200, 400))
+        _two_opt_pass(D, xs, ys, n, tour, deadline)
+        _two_opt_pass(D, xs, ys, n, tour, deadline)
+        _or_opt_pass(D, n, tour, 1, deadline)
+        cur = _tour_len_D(D, tour)
+        if cur < bestL:
+            best = tour[:]
+            bestL = cur
+        elif cur > bestL * 1.02:
+            tour = best[:]
+    return best
+
+
 def _solve_parallel(xs, ys, n, D, t0, budget):
     """4 workers fork (matrice en COW) avec 4 recettes différentes :
     standard, ILS, 2-opt mélangé, double NN ; le meilleur gagne. None si échec."""
@@ -520,15 +557,14 @@ def _solve_parallel(xs, ys, n, D, t0, budget):
     r7 = rng.randrange(n)
     r8 = rng.randrange(n)
     recipes = [
-        # 4 workers : bruit Or-opt L=2 DÉTERMINISTE (seuil = scale × arête
-        # interne, arrêt après exactement N moves — l'état final ne dépend
-        # plus de la coupure au délai) ; chaque worker balance une cellule
-        # (N, scale) différente de la grille, réparation 2-opt + Or-opt L=1
-        # entre les coups, snapshot du meilleur état
+        # 2 workers : bruit Or-opt L=2 déterministe (2 cellules de la grille
+        # (N moves, scale) avec les passes Or-opt optimisées ~2× plus
+        # rapides) ; 2 workers : ILS par reversal de sous-chaînes +
+        # réparation faible 2-opt+L1 (nouveau mécanisme)
         {"recipe": "tol", "start": 0, "noise": (2, 1.0, True, 1, 1000)},
-        {"recipe": "tol", "start": r1, "noise": (2, 1.0, True, 1, 2000)},
-        {"recipe": "tol", "start": r2, "noise": (2, 1.0, True, 1, 2500)},
-        {"recipe": "tol", "start": r3, "noise": (2, 2.0, True, 1, 1500)},
+        {"recipe": "tol", "start": r1, "noise": (2, 1.0, True, 1, 2500)},
+        {"recipe": "ils3", "start": r2},
+        {"recipe": "ils3", "start": r3},
     ]
     recipes = recipes[:nw]
     local_end = t0 + budget - 0.75
