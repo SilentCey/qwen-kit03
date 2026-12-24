@@ -186,7 +186,12 @@ def _two_opt_pass(D, xs, ys, n, tour, deadline):
 
 def _or_opt_pass(D, n, tour, L, deadline):
     """Une passe Or-opt premier-améliorant : déplace le segment de longueur L
-    (et son inverse si L > 1) au meilleur endroit. Retourne (nb, coupé)."""
+    (et son inverse si L > 1) au meilleur endroit.
+
+    Le segment voyage en bloc : seules 3 arêtes sont remplacées
+    — (a,s1), (sL,b) et (x,y) par (a,b), (x,f), (g,y) — les arêtes internes
+    du segment sont conservées (elles ne figurent donc pas dans le delta).
+    Retourne (nb, coupé)."""
     t = tour
     improved = 0
     checks = 0
@@ -200,10 +205,8 @@ def _or_opt_pass(D, n, tour, L, deadline):
             seg = [t[i]]
         s1 = seg[0]
         sL = seg[-1]
-        internal = 0.0
-        for k in range(L - 1):
-            internal += D[seg[k]][seg[k + 1]]
-        const = rowa[b] - rowa[s1] - internal - D[sL][b]
+        const = rowa[b] - rowa[s1] - D[sL][b]
+        variants = ((s1, sL), (sL, s1)) if L > 1 else ((s1, sL),)
         for j in range(n):
             checks += 1
             if checks & 4095 == 0 and time.monotonic() > deadline:
@@ -214,17 +217,22 @@ def _or_opt_pass(D, n, tour, L, deadline):
             x = t[(j - 1) % n]
             y = t[j]
             rowx = D[x]
-            if const + rowx[s1] + D[sL][y] - rowx[y] < -1e-9:
-                improved += 1
-                if i + L <= n:
-                    del t[i:i + L]
-                    pos = j - L if j >= i else j
-                else:
-                    k = n - i
-                    del t[i:]
-                    del t[:L - k]
-                    pos = j - (L - k) if j >= L - k else j + n - L
-                t[pos:pos] = seg
+            applied = False
+            for rev, (f, g) in enumerate(variants):
+                if const + rowx[f] + D[g][y] - rowx[y] < -1e-9:
+                    if i + L <= n:
+                        del t[i:i + L]
+                        pos = j - L if j >= i else j
+                    else:
+                        k = n - i
+                        del t[i:]
+                        del t[:L - k]
+                        pos = j - (L - k) if j >= L - k else j + n - L
+                    t[pos:pos] = seg if not rev else seg[::-1]
+                    improved += 1
+                    applied = True
+                    break
+            if applied:
                 break
     return improved, False
 
