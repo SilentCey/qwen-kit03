@@ -135,23 +135,30 @@ def _ends_seq(seq, pos, text, n, memo):
 
 
 def _star_like(child, starts, text, n, memo):
-    """Fins de `child*` (ou `child+` si starts ≠ [pos]) en ordre glouton."""
+    """Fins de `child*` (ou `child+` si starts ≠ [pos]) en ordre glouton.
+
+    DFS itératif : un état s'explore entièrement (sa descendance, puis lui-même)
+    avant le frère suivant ; un état déjà entièrement exploré est sauté à la
+    ré-entrée (ses résultats ont déjà été émis, même continuation)."""
     out = []
-    seen = set()
+    emitted = set()
+    black = set()
     stack = []
-    for ppos in reversed(starts):
-        if ppos not in seen:
-            seen.add(ppos)
-            stack.append((ppos, False))
+    for ppos in reversed(dict.fromkeys(starts)):
+        stack.append((ppos, False))
     while stack:
         ppos, emit = stack.pop()
         if emit:
-            out.append(ppos)
+            if ppos not in emitted:
+                emitted.add(ppos)
+                out.append(ppos)
+            black.add(ppos)
+            continue
+        if ppos in black:
             continue
         stack.append((ppos, True))
         for e in reversed(_ends(child, ppos, text, n, memo)):
-            if e not in seen:
-                seen.add(e)
+            if e != ppos:  # un enfant vide dans une répétition : sémantique sre
                 stack.append((e, False))
     return out
 
