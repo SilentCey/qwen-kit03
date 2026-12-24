@@ -518,10 +518,10 @@ def _solve_parallel(xs, ys, n, D, t0, budget):
         # réparation 2-opt + Or-opt L=1 entre les coups, snapshot du meilleur
         # état — tirage au sort large dans l'espace des points fixes
         # 2-opt+L1, où il existe assurément mieux que 34062139.1
-        {"recipe": "tol", "start": 0, "noise": (2, 3.0, True)},
-        {"recipe": "tol", "start": r1, "noise": (2, 3.0, True)},
-        {"recipe": "tol", "start": r2, "noise": (2, 3.0, True)},
-        {"recipe": "tol", "start": r3, "noise": (2, 3.0, True)},
+        {"recipe": "tol", "start": 0, "noise": (2, 1.5, True)},
+        {"recipe": "tol", "start": r1, "noise": (2, 1.5, True)},
+        {"recipe": "tol", "start": r2, "noise": (2, 1.5, True)},
+        {"recipe": "tol", "start": r3, "noise": (2, 1.5, True)},
     ]
     recipes = recipes[:nw]
     local_end = t0 + budget - 0.75
