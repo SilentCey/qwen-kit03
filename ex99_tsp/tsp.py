@@ -414,6 +414,138 @@ def _worker_proc(conn, k):
         conn.close()
 
 
+def _polish_child(conn):
+    """Enfant de polissage parent : passe premier-améliorant restreinte aux
+    i ∈ [i0, i1) sur SA COPIE du tour (j global, scan optimisé : X/RX/Y
+    précalculés, recalés après chaque move), renvoie la copie."""
+    try:
+        D, t, n, i0, i1, L, deadline = _W["polish"]
+        i1 = min(i1, n - 1 if L == 0 else n)
+        if L == 0:
+            t2 = t + [t[0]]
+            checks = 0
+            for i in range(i0, i1):
+                a = t[i]
+                b = t[i + 1]
+                rowa = D[a]
+                rowb = D[b]
+                dab = rowa[b]
+                for j in range(i + 2, n):
+                    checks += 1
+                    if checks & 4095 == 0 and time.monotonic() > deadline:
+                        break
+                    c = t[j]
+                    d = t2[j + 1]
+                    rowc = D[c]
+                    if rowa[c] + rowb[d] - dab - rowc[d] < -1e-9:
+                        seg = t[i + 1:j + 1]
+                        seg.reverse()
+                        t[i + 1:j + 1] = seg
+                        seg2 = t2[i + 1:j + 1]
+                        seg2.reverse()
+                        t2[i + 1:j + 1] = seg2
+                        b = t[i + 1]
+                        rowb = D[b]
+                        dab = rowa[b]
+                        break
+        else:
+            X = t[-1:] + t[:-1]  # X[j] = t[(j-1) % n]
+            RX = [D[x] for x in X]
+            checks = 0
+            for i in range(i0, i1):
+                a = t[(i - 1) % n]
+                b = t[(i + L) % n]
+                rowa = D[a]
+                seg = t[i:i + L] if i + L <= n else t[i:] + t[:i + L - n]
+                s1 = seg[0]
+                sL = seg[-1]
+                const = rowa[b] - rowa[s1] - D[sL][b]
+                rs1 = D[s1]
+                for j in range(n):
+                    checks += 1
+                    if checks & 4095 == 0 and time.monotonic() > deadline:
+                        break
+                    if j >= i and j - i <= L:
+                        continue
+                    rowx = RX[j]
+                    y = t[j]
+                    if const + rowx[s1] + rs1[y] - rowx[y] < -1e-9:
+                        if i + L <= n:
+                            del t[i:i + L]
+                            pos = j - L if j >= i else j
+                        else:
+                            k2 = n - i
+                            del t[i:]
+                            del t[:L - k2]
+                            pos = j - (L - k2) if j >= L - k2 else j + n - L
+                        t[pos:pos] = seg
+                        X = t[-1:] + t[:-1]
+                        RX = [D[x] for x in X]
+                        break
+        conn.send(t)
+    except Exception:
+        try:
+            conn.send(None)
+        except Exception:
+            pass
+    finally:
+        conn.close()
+
+
+def _parent_polish(D, xs, ys, n, tour, deadline):
+    """Réparation parent parallèle : à chaque round, np_ enfants balayent des
+    chunks disjoints d'indices i (j global, premier-améliorant) sur leur
+    copie privée ; le parent garde la meilleure copie. Monotone (Δ < 0 seul)
+    et bornée par `deadline`."""
+    np_ = min(3, os.cpu_count() or 1)
+
+    def _len(tour2):
+        s = 0.0
+        for i in range(n):
+            s += D[tour2[i]][tour2[(i + 1) % n]]
+        return s
+
+    res = tour
+    for L, rounds in ((0, 1), (1, 2), (2, 1)):
+        for _ in range(rounds):
+            if time.monotonic() > deadline - 0.05:
+                return res
+            chunk = (n + np_ - 1) // np_
+            procs = []
+            for c in range(np_):
+                i0 = c * chunk
+                if i0 >= (n - 1 if L == 0 else n):
+                    break
+                pc, cc = mp.Pipe()
+                _W["polish"] = (D, res[:], n, i0, min(i0 + chunk, n), L, deadline)
+                p = mp.Process(target=_polish_child, args=(cc,))
+                p.start()
+                procs.append((pc, p))
+            if not procs:
+                break
+            best = res
+            bestL = _len(res)
+            for pc, p in procs:
+                p.join(timeout=max(0.05, deadline - time.monotonic()))
+                if p.is_alive():
+                    p.terminate()
+                    p.join(timeout=1)
+                    p.kill()
+                try:
+                    if pc.poll():
+                        cand = pc.recv()
+                        if cand is not None and _is_perm(cand, n):
+                            Lc = _len(cand)
+                            if Lc < bestL:
+                                best = cand
+                                bestL = Lc
+                except Exception:
+                    pass
+                pc.close()
+            res = best
+    return res
+
+
 def _solve_parallel(xs, ys, n, D, t0, budget):
     """4 workers fork (matrice en COW) sur des départs différents ; None si échec."""
     if budget < 10.0:
@@ -504,17 +636,16 @@ def solve(points, time_limit):
             if tour is not None and _is_perm(tour, n):
                 # réparation parent du meilleur tour : l'état renvoyé par un
                 # worker est brut (coupé au milieu d'une passe bruit) — le
-                # parent a ~2 s de marge : passe 2-opt (l'état peut avoir du
-                # relâchement 2-opt non visité par la passe bruit coupée) puis
-                # passe Or-opt L=1 premier-améliorant en ORDRE INVERSE des i
-                # (le relâchement Or-opt se concentre dans la queue du balayage
-                # bruit, jamais revisitée — le scan inverse la soigne en
-                # premier). Tout est monotone (seuls les Δ < 0 sont acceptés)
+                # parent a ~2 s de marge et les 4 cœurs sont libres :
+                # polissage PARALLÈLE (3 enfants, chunks d'i disjoints, j
+                # global, premier-améliorant ; la meilleure copie gagne à
+                # chaque round) : 2-opt complet, puis L1 sur 2 rounds
+                # (~50 % des i soignés à fond), puis L2 si le délai le
+                # permet. Monotone (seuls les Δ < 0 sont acceptés)
                 pdl = t0 + float(time_limit) - 0.5
-                _two_opt_pass(D, xs, ys, n, tour, pdl - 1.1)
-                _or_opt_pass(D, n, tour, 1, pdl, order=range(n - 1, -1, -1))
-                if _is_perm(tour, n):
-                    return tour
+                tour2 = _parent_polish(D, xs, ys, n, tour, pdl)
+                if _is_perm(tour2, n):
+                    return tour2
         except Exception:
             pass
 
