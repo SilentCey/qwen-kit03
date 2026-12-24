@@ -188,7 +188,7 @@ def _two_opt_pass(D, xs, ys, n, tour, deadline, order=None):
 
 
 def _or_opt_pass(D, n, tour, L, deadline, tol=-1e-9, noise_scale=0.0,
-                 single_variant=False):
+                 single_variant=False, jstep=1):
     """Une passe Or-opt premier-améliorant : déplace le segment de longueur L
     (et son inverse si L > 1) au meilleur endroit. `tol` > 0 accepte aussi des
     détériorations inférieures à `tol` (mode « bruit contrôlé » du polissage).
@@ -196,6 +196,8 @@ def _or_opt_pass(D, n, tour, L, deadline, tol=-1e-9, noise_scale=0.0,
     du segment (distance des villes déplacées entre elles) — chaque move a
     alors droit à sa propre marge (forte perturbation, réparation ensuite).
     `single_variant` : n'essaie pas le segment inversé (comportement d'origine).
+    `jstep` > 1 : n'explore que 1 j sur `jstep` (passe bruit plus rapide,
+    moins de moves : laisse plus de temps aux réparations du cycle suivant).
 
     Le segment voyage en bloc : seules 3 arêtes sont remplacées
     — (a,s1), (sL,b) et (x,y) par (a,b), (x,f), (g,y) — les arêtes internes
@@ -227,6 +229,8 @@ def _or_opt_pass(D, n, tour, L, deadline, tol=-1e-9, noise_scale=0.0,
         else:
             variants = ((s1, sL), (sL, s1)) if L > 1 else ((s1, sL),)
         for j in range(n):
+            if jstep > 1 and j % jstep:
+                continue
             checks += 1
             if checks & 4095 == 0 and time.monotonic() > deadline:
                 return improved, True
@@ -455,7 +459,7 @@ def _noise_search(D, xs, ys, n, tour, deadline, noise):
     à chaque passe qui bouge (et à la coupure de délai) on mesure la longueur
     et on garde la copie du meilleur — un transitoire de la trajectoire
     (souvent meilleur que l'état final) n'est jamais perdu."""
-    nL, nscale, nsingle = noise
+    nL, nscale, nsingle, nsstep = (noise + (1,))[:4]
     best = tour[:]
     bestL = _tour_len_D(D, tour)
 
@@ -474,7 +478,8 @@ def _noise_search(D, xs, ys, n, tour, deadline, noise):
             elif L == nL:
                 imp, cut = _or_opt_pass(D, n, tour, L, deadline,
                                         noise_scale=nscale,
-                                        single_variant=nsingle)
+                                        single_variant=nsingle,
+                                        jstep=nsstep)
             else:
                 imp, cut = _or_opt_pass(D, n, tour, L, deadline)
             moved += imp
@@ -509,12 +514,13 @@ def _solve_parallel(xs, ys, n, D, t0, budget):
     r8 = rng.randrange(n)
     recipes = [
         # 4 workers bruités try=3 (L=2, seuil = arête interne, variante
-        # simple), snapshot du meilleur état ; nouveaux départs (r5..r8) :
-        # un jeu de bassins différent des tentatives précédentes
-        {"recipe": "tol", "start": r5, "noise": (2, 1.0, True)},
-        {"recipe": "tol", "start": r6, "noise": (2, 1.0, True)},
-        {"recipe": "tol", "start": r7, "noise": (2, 1.0, True)},
-        {"recipe": "tol", "start": r8, "noise": (2, 1.0, True)},
+        # simple), snapshot du meilleur état ; départs A (les meilleurs vus)
+        # et bruit jstep=2 : passe 2× plus rapide → 2-3× plus de cycles
+        # réparation (2-opt + Or-opt L=1) avant le délai
+        {"recipe": "tol", "start": 0, "noise": (2, 1.0, True, 2)},
+        {"recipe": "tol", "start": r1, "noise": (2, 1.0, True, 2)},
+        {"recipe": "tol", "start": r2, "noise": (2, 1.0, True, 2)},
+        {"recipe": "tol", "start": r3, "noise": (2, 1.0, True, 2)},
     ]
     recipes = recipes[:nw]
     local_end = t0 + budget - 0.75
