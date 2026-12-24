@@ -110,13 +110,16 @@ def _nn_tour(xs, ys, n, start, D, deadline=None):
     return tour
 
 
-def _two_opt_pass(D, xs, ys, n, tour, deadline):
-    """Une passe 2-opt premier-améliorant. Retourne (nb_améliorations, coupé)."""
+def _two_opt_pass(D, xs, ys, n, tour, deadline, order=None):
+    """Une passe 2-opt premier-améliorant. `order` : permutation de i à
+    appliquer à la place de 0..n-2 (autre trajet, même couverture).
+    Retourne (nb_améliorations, coupé)."""
     t = tour
     t2 = t + [t[0]]
     improved = 0
+    idxs = order if order is not None else range(n - 1)
     if D is not None:
-        for i in range(n - 1):
+        for i in idxs:
             a = t[i]
             b = t[i + 1]
             rowa = D[a]
@@ -142,7 +145,7 @@ def _two_opt_pass(D, xs, ys, n, tour, deadline):
                     if (improved & 255) == 0 and time.monotonic() > deadline:
                         return improved, True
     else:
-        for i in range(n - 1):
+        for i in idxs:
             a = t[i]
             b = t[i + 1]
             ax = xs[a]
@@ -237,14 +240,17 @@ def _or_opt_pass(D, n, tour, L, deadline):
     return improved, False
 
 
-def _local_search(D, xs, ys, n, tour, deadline):
-    """2-opt / Or-opt entrelacés jusqu'à convergence ou délai."""
+def _local_search(D, xs, ys, n, tour, deadline, shuffle2opt=False, rng=None):
+    """2-opt / Or-opt entrelacés jusqu'à convergence ou délai.
+    `shuffle2opt` : ordre de i mélangé à chaque passe 2-opt (autre trajet de
+    premier-améliorant, même point fixe final)."""
     moved = 0
     while time.monotonic() < deadline:
         moved = 0
         for L in ((0, 1, 2, 3) if D is not None else (0,)):
             if L == 0:
-                imp, cut = _two_opt_pass(D, xs, ys, n, tour, deadline)
+                order = rng.sample(range(n - 1), n - 1) if (shuffle2opt and rng is not None) else None
+                imp, cut = _two_opt_pass(D, xs, ys, n, tour, deadline, order)
             else:
                 imp, cut = _or_opt_pass(D, n, tour, L, deadline)
             moved += imp
@@ -317,17 +323,81 @@ def _is_perm(t, n):
     return True
 
 
+def _perturb_subpath(t, n, rng, k):
+    """Inverse une sous-chaine cyclique de longueur k (perturbation ILS)."""
+    p = rng.randrange(n)
+    if p + k <= n:
+        seg = t[p:p + k]
+        seg.reverse()
+        t[p:p + k] = seg
+    else:
+        k1 = n - p
+        seq = t[p:] + t[:k - k1]
+        seq.reverse()
+        t[p:] = seq[:k1]
+        t[:k - k1] = seq[k1:]
+
+
+def _tour_len_D(D, tour):
+    s = 0.0
+    n = len(tour)
+    for i in range(n):
+        s += D[tour[i]][tour[(i + 1) % n]]
+    return s
+
+
+def _ils_polish(D, xs, ys, n, tour, deadline, seed):
+    """Fin de course ILS (redémarré) : perturbe une sous-chaine du meilleur tour,
+    re-optimise ; garde le meilleur (copie, jamais l'alias). Négligé si le temps
+    restant est trop court."""
+    rng = random.Random(seed)
+    best = tour[:]
+    bestL = _tour_len_D(D, best)
+    cur = tour
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining < 6.0:
+            break
+        _perturb_subpath(cur, n, rng, rng.randint(40, 90))
+        reopt = min(5.0, remaining - 1.0)
+        _local_search(D, xs, ys, n, cur, time.monotonic() + max(2.0, reopt))
+        curL = _tour_len_D(D, cur)
+        if curL < bestL:
+            best = cur
+            bestL = curL
+            cur = best[:]
+        else:
+            cur = best[:]
+    return best
+
+
 def _worker_proc(conn, k):
-    """Worker : son tour NN (départ donné) + recherche locale, renvoie (longueur, tour)."""
+    """Worker : recette selon _W["task"] (standard / ils / shuffle / dual),
+    renvoie (longueur, tour)."""
     try:
-        start = _W["task"]
+        task = _W["task"]
         D, xs, ys, n = _W["D"], _W["xs"], _W["ys"], _W["n"]
         local_end = _W["local_end"]
-        tour = _nn_tour(xs, ys, n, start, D, local_end)
-        _local_search(D, xs, ys, n, tour, local_end)
-        s = 0.0
-        for i in range(n):
-            s += D[tour[i]][tour[(i + 1) % n]]
+        recipe = task["recipe"]
+        start = task["start"]
+        if recipe == "dual":
+            t1 = _nn_tour(xs, ys, n, start, D, local_end)
+            t2 = _nn_tour(xs, ys, n, task["start2"], D, local_end)
+            tour = t1 if _tour_len_D(D, t1) <= _tour_len_D(D, t2) else t2
+            _local_search(D, xs, ys, n, tour, local_end)
+        elif recipe == "shuffle":
+            tour = _nn_tour(xs, ys, n, start, D, local_end)
+            _local_search(D, xs, ys, n, tour, local_end,
+                          shuffle2opt=True, rng=random.Random(_SEED + 500 + k))
+        elif recipe == "ils":
+            tour = _nn_tour(xs, ys, n, start, D, local_end)
+            # converge d'abord, puis laisse ~7 s au polissage ILS
+            _local_search(D, xs, ys, n, tour, local_end - 7.0)
+            tour = _ils_polish(D, xs, ys, n, tour, local_end, _SEED + 1000 + k)
+        else:
+            tour = _nn_tour(xs, ys, n, start, D, local_end)
+            _local_search(D, xs, ys, n, tour, local_end)
+        s = _tour_len_D(D, tour)
         conn.send((s, tour))
     except Exception:
         try:
@@ -339,14 +409,25 @@ def _worker_proc(conn, k):
 
 
 def _solve_parallel(xs, ys, n, D, t0, budget):
-    """4 workers fork (matrice en COW) sur des départs différents ; None si échec."""
+    """4 workers fork (matrice en COW) avec 4 recettes différentes :
+    standard, ILS, 2-opt mélangé, double NN ; le meilleur gagne. None si échec."""
     if budget < 10.0:
         return None
     nw = min(4, os.cpu_count() or 1)
     if budget < 14.0:
         nw = min(nw, 2)
     rng = random.Random(_SEED)
-    starts = [0] + [rng.randrange(n) for _ in range(nw - 1)]
+    r1 = rng.randrange(n)
+    r2 = rng.randrange(n)
+    r3 = rng.randrange(n)
+    r4 = rng.randrange(n)
+    recipes = [
+        {"recipe": "std", "start": 0},
+        {"recipe": "shuffle", "start": r2},
+        {"recipe": "ils", "start": r1},
+        {"recipe": "dual", "start": r3, "start2": r4},
+    ]
+    recipes = recipes[:nw]
     local_end = t0 + budget - 0.75
 
     _W["D"] = D
@@ -358,7 +439,7 @@ def _solve_parallel(xs, ys, n, D, t0, budget):
     procs = []
     for k in range(nw):
         parent_conn, child_conn = mp.Pipe()
-        _W["task"] = starts[k]
+        _W["task"] = recipes[k]
         p = mp.Process(target=_worker_proc, args=(child_conn, k))
         p.start()
         procs.append((k, parent_conn, p))
@@ -456,5 +537,7 @@ def solve(points, time_limit):
     if best is None:  # garde-fou : identité (toujours une permutation valide)
         best = list(range(n))
 
-    _local_search(D, xs, ys, n, best, ls_dl)
+    _local_search(D, xs, ys, n, best, ls_dl - (7.0 if D is not None and n >= 800 else 0.0))
+    if D is not None:
+        best = _ils_polish(D, xs, ys, n, best, ls_dl, _SEED + 77)
     return best
