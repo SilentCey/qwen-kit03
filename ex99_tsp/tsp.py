@@ -393,13 +393,14 @@ def _is_perm(t, n):
 def _worker_proc(conn, k):
     """Worker : son tour NN (départ donné) + recherche locale, renvoie (longueur, tour)."""
     try:
-        start, seq, wl = _W["task"]
+        start, seq = _W["task"]
         D, xs, ys, n = _W["D"], _W["xs"], _W["ys"], _W["n"]
-        tour = _nn_tour(xs, ys, n, start, D, wl)
+        local_end = _W["local_end"]
+        tour = _nn_tour(xs, ys, n, start, D, local_end)
         if seq is None:
-            tour = _local_search(D, xs, ys, n, tour, wl)
+            tour = _local_search(D, xs, ys, n, tour, local_end)
         else:
-            tour = _ls_seq(D, xs, ys, n, tour, wl, seq)
+            tour = _ls_seq(D, xs, ys, n, tour, local_end, seq)
         s = 0.0
         for i in range(n):
             s += D[tour[i]][tour[(i + 1) % n]]
@@ -499,7 +500,7 @@ def _polish_child2(conn):
     parent pourra réappliquer ces moves sur un tour commun en revalidant le
     delta courant (un move caduc est sauté). Renvoie (copie, moves)."""
     try:
-        D, t, n, i0, i1, L, deadline = _W["polish"]
+        D, t, n, i0, i1, L, deadline, jstep, joff = _W["polish"]
         i1 = min(i1, n - 1 if L == 0 else n)
         moves = []
         if L == 0:
@@ -542,7 +543,7 @@ def _polish_child2(conn):
                 sL = seg[-1]
                 const = rowa[b] - rowa[s1] - D[sL][b]
                 rs1 = D[s1]
-                for j in range(n):
+                for j in range(joff, n, jstep):
                     checks += 1
                     if checks & 4095 == 0 and time.monotonic() > deadline:
                         break
@@ -720,9 +721,12 @@ def _parent_polish(D, xs, ys, n, tour, deadline):
             res = best
     # — rounds L2 / L3 : fusion des moves par villes (L1 déjà LO à ce
     # stade — l'état a été polissé L1 en entier dans les tentatives
-    # précédentes ; le budget va au relâchement L2/L3, jamais visité) —
-    for L, rounds in ((2, 1), (3, 2)):
-        for _ in range(rounds):
+    # précédentes ; le budget va au relâchement L2/L3). Les deux premiers
+    # rounds (j complet) reproduisent à l'identique le polissage de l'état
+    # record ; les deux derniers (jstep=2, joff=1) sont des passes bonus sur
+    # les impairs, monotoniquement additives. —
+    for L, jstep, joff in ((2, 1, 0), (3, 1, 0), (2, 2, 1), (3, 2, 1)):
+        if True:
             if time.monotonic() > deadline - 0.05:
                 return res
             chunk = (n + np_ - 1) // np_
@@ -732,7 +736,7 @@ def _parent_polish(D, xs, ys, n, tour, deadline):
                 if i0 >= n:
                     break
                 pc, cc = mp.Pipe()
-                _W["polish"] = (D, res[:], n, i0, min(i0 + chunk, n), L, deadline)
+                _W["polish"] = (D, res[:], n, i0, min(i0 + chunk, n), L, deadline, jstep, joff)
                 p = mp.Process(target=_polish_child2, args=(cc,))
                 p.start()
                 procs.append((pc, p))
@@ -777,19 +781,17 @@ def _solve_parallel(xs, ys, n, D, t0, budget):
         nw = min(nw, 2)
     rng = random.Random(_SEED)
     starts = [0] + [rng.randrange(n) for _ in range(nw - 1)]
-    # worker 0 : la trajectoire-ticket (celle qui donne le meilleur état de
-    # coupure), avec un délai ÉTENDU de 0.4 s : la trajectoire est
-    # déterministe, le délai ne fait que reculer le point de coupure —
-    # l'ensemble des états visités (et donc le snapshot du meilleur) ne
-    # peut qu'améliorer ou tenir. Workers 1-3 : même convergence 2-opt + L1,
-    # queue « bruit » différente (niveau L3 à la place de L2, ou L2 balayé
-    # en sens inverse) — chacun explore un autre bassin post-bruit, snapshot
-    # du meilleur état
+    # worker 0 : la trajectoire-ticket (inchangée — le délai étendu de
+    # l'essai 29 a prouvé que le point de coupure dépend du taux de charge :
+    # retour au délai d'origine qui donne l'état de coupure 34006707.5).
+    # Workers 1-3 : même convergence 2-opt + L1, queue « bruit » différente
+    # (niveau L3 à la place de L2, ou L2 balayé en sens inverse) — chacun
+    # explore un autre bassin post-bruit, snapshot du meilleur état
     rev = range(n - 1, -1, -1)
-    tasks = [(0, None, local_end + 0.4),
-             (starts[1], [(0, None), (1, None), (3, None)], local_end),
-             (starts[2], [(0, None), (1, None), (2, rev)], local_end),
-             (starts[3], [(0, None), (1, None), (3, rev)], local_end)]
+    tasks = [(0, None),
+             (starts[1], [(0, None), (1, None), (3, None)]),
+             (starts[2], [(0, None), (1, None), (2, rev)]),
+             (starts[3], [(0, None), (1, None), (3, rev)])]
     tasks = tasks[:nw]
     local_end = t0 + budget - 0.75
 
