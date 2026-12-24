@@ -438,11 +438,15 @@ def solve(points, time_limit):
             tour = _solve_parallel(xs, ys, n, D, t0, budget)
             if tour is not None and _is_perm(tour, n):
                 # réparation parent du meilleur tour : l'état renvoyé par un
-                # worker est souvent brut (coupé au milieu d'une passe bruit,
-                # sans la réparation 2-opt+Or-opt qui suivrait côté worker) —
-                # le parent a ~2 s de marge et sa passe 2-opt est déterministe
+                # worker est souvent brut (coupé au milieu d'une passe bruit) —
+                # le parent a ~2 s de marge : passe 2-opt (l'état est déjà un
+                # LO 2-opt la plupart du temps, c'est un no-op) puis passe
+                # Or-opt L=1 premier-améliorant coupée au délai (~28 % de la
+                # passe : la couverture j continue soigne les premières i à
+                # fond). Tout est monotone (seuls les Δ < 0 sont acceptés)
                 pdl = t0 + float(time_limit) - 0.5
                 _two_opt_pass(D, xs, ys, n, tour, pdl)
+                _or_opt_pass(D, n, tour, 1, pdl)
                 if _is_perm(tour, n):
                     return tour
         except Exception:
