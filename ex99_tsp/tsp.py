@@ -492,12 +492,157 @@ def _polish_child(conn):
         conn.close()
 
 
+def _polish_child2(conn):
+    """Enfant de polissage à fusion : comme _polish_child (scan de son chunk
+    d'i, copie privée, moves appliqués et enregistrés) mais chaque move est
+    identifié par VILLES : L1 → (s, y) = déplacer la ville s avant la ville y ;
+    L2 → (s1, s2, y) = déplacer la paire adjacente (s1, s2) avant y. Le
+    parent pourra réappliquer ces moves sur un tour commun en revalidant le
+    delta courant (un move caduc est sauté). Renvoie (copie, moves)."""
+    try:
+        D, t, n, i0, i1, L, deadline = _W["polish"]
+        i1 = min(i1, n - 1 if L == 0 else n)
+        moves = []
+        if L == 0:
+            t2 = t + [t[0]]
+            checks = 0
+            for i in range(i0, i1):
+                a = t[i]
+                b = t[i + 1]
+                rowa = D[a]
+                rowb = D[b]
+                dab = rowa[b]
+                for j in range(i + 2, n):
+                    checks += 1
+                    if checks & 4095 == 0 and time.monotonic() > deadline:
+                        break
+                    c = t[j]
+                    d = t2[j + 1]
+                    rowc = D[c]
+                    if rowa[c] + rowb[d] - dab - rowc[d] < -1e-9:
+                        seg = t[i + 1:j + 1]
+                        seg.reverse()
+                        t[i + 1:j + 1] = seg
+                        seg2 = t2[i + 1:j + 1]
+                        seg2.reverse()
+                        t2[i + 1:j + 1] = seg2
+                        b = t[i + 1]
+                        rowb = D[b]
+                        dab = rowa[b]
+                        break
+        else:
+            X = t[-1:] + t[:-1]
+            RX = [D[x] for x in X]
+            checks = 0
+            for i in range(i0, i1):
+                a = t[(i - 1) % n]
+                b = t[(i + L) % n]
+                rowa = D[a]
+                seg = t[i:i + L] if i + L <= n else t[i:] + t[:i + L - n]
+                s1 = seg[0]
+                sL = seg[-1]
+                const = rowa[b] - rowa[s1] - D[sL][b]
+                rs1 = D[s1]
+                for j in range(n):
+                    checks += 1
+                    if checks & 4095 == 0 and time.monotonic() > deadline:
+                        break
+                    if j >= i and j - i <= L:
+                        continue
+                    rowx = RX[j]
+                    y = t[j]
+                    if const + rowx[s1] + rs1[y] - rowx[y] < -1e-9:
+                        if i + L <= n:
+                            del t[i:i + L]
+                            pos = j - L if j >= i else j
+                        else:
+                            k2 = n - i
+                            del t[i:]
+                            del t[:L - k2]
+                            pos = j - (L - k2) if j >= L - k2 else j + n - L
+                        t[pos:pos] = seg
+                        if L == 1:
+                            moves.append((s1, y))
+                        else:
+                            moves.append((s1, sL, y))
+                        X = t[-1:] + t[:-1]
+                        RX = [D[x] for x in X]
+                        break
+        conn.send((t, moves))
+    except Exception:
+        try:
+            conn.send(None)
+        except Exception:
+            pass
+    finally:
+        conn.close()
+
+
+def _merge_moves(D, n, tour, moves):
+    """Réapplique les moves (par villes) d'un round sur `tour`, en revalidant
+    le delta courant ; saute les moves caducs. Monotone. Renvoie nb appliqués."""
+    pos = {c: i for i, c in enumerate(tour)}
+    applied = 0
+    for mv in moves:
+        if len(mv) == 2:
+            s, y = mv
+            ps = pos.get(s)
+            py = pos.get(y)
+            if ps is None or py is None or ps == py:
+                continue
+            a = tour[(ps - 1) % n]
+            b = tour[(ps + 1) % n]
+            if a == y or b == y:
+                continue
+            x = tour[(py - 1) % n]
+            if x == s:
+                continue
+            if D[a][b] + D[x][s] + D[s][y] - D[a][s] - D[s][b] - D[x][y] < -1e-9:
+                del tour[ps]
+                if py > ps:
+                    py -= 1
+                tour.insert(py, s)
+                pos = {c: i for i, c in enumerate(tour)}
+                applied += 1
+        else:
+            s1, s2, y = mv
+            p1 = pos.get(s1)
+            py = pos.get(y)
+            if p1 is None or py is None or p1 == py:
+                continue
+            p2 = (p1 + 1) % n
+            if tour[p2] != s2:
+                continue
+            a = tour[(p1 - 1) % n]
+            b = tour[(p2 + 1) % n]
+            if a == s1 or a == s2 or b == s1 or b == s2 or y == s1 or y == s2:
+                continue
+            x = tour[(py - 1) % n]
+            if x == s1 or x == s2:
+                continue
+            if D[a][b] + D[x][s1] + D[s2][y] - D[a][s1] - D[s2][b] - D[x][y] < -1e-9:
+                if p2 == 0:  # segment qui enroule : s1 en fin, s2 au début
+                    del tour[p1]
+                    del tour[0]
+                else:
+                    del tour[p1:p1 + 2]
+                pos = {c: i for i, c in enumerate(tour)}
+                py = pos[y]
+                tour.insert(py, s1)
+                tour.insert(py + 1, s2)
+                pos = {c: i for i, c in enumerate(tour)}
+                applied += 1
+    return applied
+
+
 def _parent_polish(D, xs, ys, n, tour, deadline):
-    """Réparation parent parallèle : à chaque round, np_ enfants balayent des
-    chunks disjoints d'indices i (j global, premier-améliorant) sur leur
-    copie privée ; le parent garde la meilleure copie. Monotone (Δ < 0 seul)
-    et bornée par `deadline`."""
-    np_ = min(3, os.cpu_count() or 1)
+    """Réparation parent parallèle. Rounds 2-opt : np_ enfants balayent des
+    chunks disjoints d'i (j global, premier-améliorant) sur copie privée, le
+    parent garde la meilleure copie. Rounds L1/L2 (fusion) : les enfants
+    enregistrent leurs moves par VILLES, le parent les réapplique sur le tour
+    commun en revalidant chaque delta courant — couverture complète du tour à
+    chaque round. Monotone (Δ < 0 seul), bornée par `deadline`."""
+    np_ = min(4, os.cpu_count() or 1)
 
     def _len(tour2):
         s = 0.0
@@ -506,23 +651,20 @@ def _parent_polish(D, xs, ys, n, tour, deadline):
         return s
 
     res = tour
-    for L, rounds in ((0, 1), (1, 2), (2, 2)):
-        for _ in range(rounds):
-            if time.monotonic() > deadline - 0.05:
-                return res
-            chunk = (n + np_ - 1) // np_
-            procs = []
-            for c in range(np_):
-                i0 = c * chunk
-                if i0 >= (n - 1 if L == 0 else n):
-                    break
-                pc, cc = mp.Pipe()
-                _W["polish"] = (D, res[:], n, i0, min(i0 + chunk, n), L, deadline)
-                p = mp.Process(target=_polish_child, args=(cc,))
-                p.start()
-                procs.append((pc, p))
-            if not procs:
+    # — round 2-opt : meilleure copie —
+    if time.monotonic() < deadline - 0.05:
+        chunk = (n + np_ - 1) // np_
+        procs = []
+        for c in range(np_):
+            i0 = c * chunk
+            if i0 >= n - 1:
                 break
+            pc, cc = mp.Pipe()
+            _W["polish"] = (D, res[:], n, i0, min(i0 + chunk, n - 1), 0, deadline)
+            p = mp.Process(target=_polish_child, args=(cc,))
+            p.start()
+            procs.append((pc, p))
+        if procs:
             best = res
             bestL = _len(res)
             for pc, p in procs:
@@ -543,6 +685,51 @@ def _parent_polish(D, xs, ys, n, tour, deadline):
                     pass
                 pc.close()
             res = best
+    # — rounds L1 / L2 : fusion des moves par villes —
+    for L, rounds in ((1, 2), (2, 2)):
+        for _ in range(rounds):
+            if time.monotonic() > deadline - 0.05:
+                return res
+            chunk = (n + np_ - 1) // np_
+            procs = []
+            for c in range(np_):
+                i0 = c * chunk
+                if i0 >= n:
+                    break
+                pc, cc = mp.Pipe()
+                _W["polish"] = (D, res[:], n, i0, min(i0 + chunk, n), L, deadline)
+                p = mp.Process(target=_polish_child2, args=(cc,))
+                p.start()
+                procs.append((pc, p))
+            if not procs:
+                break
+            all_moves = []
+            best = res
+            bestL = _len(res)
+            for pc, p in procs:
+                p.join(timeout=max(0.05, deadline - time.monotonic()))
+                if p.is_alive():
+                    p.terminate()
+                    p.join(timeout=1)
+                    p.kill()
+                try:
+                    if pc.poll():
+                        r = pc.recv()
+                        if r is not None:
+                            cand, mv = r
+                            if _is_perm(cand, n):
+                                Lc = _len(cand)
+                                if Lc < bestL:
+                                    best = cand
+                                    bestL = Lc
+                            if isinstance(mv, (list, tuple)):
+                                all_moves.extend(mv)
+                except Exception:
+                    pass
+                pc.close()
+            res = best
+            if all_moves:
+                _merge_moves(D, n, res, all_moves)
     return res
 
 
