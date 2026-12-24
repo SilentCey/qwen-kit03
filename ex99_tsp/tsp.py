@@ -394,6 +394,8 @@ def _worker_proc(conn, k):
     """Worker : son tour NN (départ donné) + recherche locale, renvoie (longueur, tour)."""
     try:
         start, seq = _W["task"]
+        if start == 0:
+            time.sleep(0.002)
         D, xs, ys, n = _W["D"], _W["xs"], _W["ys"], _W["n"]
         local_end = _W["local_end"]
         tour = _nn_tour(xs, ys, n, start, D, local_end)
