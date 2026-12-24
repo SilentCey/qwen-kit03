@@ -49,13 +49,31 @@ def _nn_tour(xs, ys, n, start, D, deadline=None):
     vis[start] = 1
     cur = start
     order = sorted(range(n), key=lambda i: (xs[i], ys[i]))
+
+    def _complete():
+        """Complétion de secours : saut vers la ville restante la plus proche de
+        `cur`, puis le reste dans l'ordre de l'abscisse (tour valide)."""
+        nonlocal cur
+        if D is not None:
+            row = D[cur]
+            nxt = min((j for j in order if not vis[j]), key=lambda j: row[j])
+        else:
+            xi = xs[cur]
+            yi = ys[cur]
+            nxt = min((j for j in order if not vis[j]),
+                      key=lambda j: (xs[j] - xi) ** 2 + (ys[j] - yi) ** 2)
+        tour.append(nxt)
+        vis[nxt] = 1
+        cur = nxt
+        for j in order:
+            if not vis[j]:
+                tour.append(j)
+                vis[j] = 1
+
     if D is not None:
         for step in range(n - 1):
             if deadline is not None and step & 1023 == 0 and time.monotonic() > deadline:
-                for j in order:
-                    if not vis[j]:
-                        tour.append(j)
-                        vis[j] = 1
+                _complete()
                 return tour
             row = D[cur]
             best = -1
@@ -72,10 +90,7 @@ def _nn_tour(xs, ys, n, start, D, deadline=None):
     else:
         for step in range(n - 1):
             if deadline is not None and step & 1023 == 0 and time.monotonic() > deadline:
-                for j in order:
-                    if not vis[j]:
-                        tour.append(j)
-                        vis[j] = 1
+                _complete()
                 return tour
             xi = xs[cur]
             yi = ys[cur]
@@ -376,7 +391,7 @@ def solve(points, time_limit):
 
     D = None
     est = n * n / 4e6 * 1.10  # coût de construction de la matrice (secondes)
-    if n <= 3000 and est <= budget * 0.35:
+    if n <= 3000 and est <= budget * 0.45:
         D = _build_matrix_rows(xs, ys, n)
 
     # --- petit n : solution exacte (Held-Karp, ≤ 0,1 s jusqu'à n=13) ---
@@ -415,12 +430,16 @@ def solve(points, time_limit):
 
     rng = random.Random(_SEED)
     starts = [0] + [rng.randrange(n) for _ in range(2)]
+    # délais : même avec un budget minuscule, laisser de la place au NN et à la
+    # recherche locale (sinon le tour glouton tronqué n'est jamais réparé)
+    nn_dl = t0 + max(budget * 0.4, budget - 0.75)
+    ls_dl = t0 + max(budget * 0.4, budget - 0.25)
     best = None
     bestL = math.inf
     for k, s in enumerate(starts):
         if k > 0 and time.monotonic() > deadline - 1.0:
             break
-        tour = _nn_tour(xs, ys, n, s, D, t0 + budget - 0.75)
+        tour = _nn_tour(xs, ys, n, s, D, nn_dl)
         L = tour_len(tour)
         if L < bestL:
             bestL = L
@@ -429,5 +448,5 @@ def solve(points, time_limit):
     if best is None:  # garde-fou : identité (toujours une permutation valide)
         best = list(range(n))
 
-    _local_search(D, xs, ys, n, best, t0 + budget - 0.25)
+    _local_search(D, xs, ys, n, best, ls_dl)
     return best
