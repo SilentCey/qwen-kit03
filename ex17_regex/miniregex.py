@@ -122,15 +122,12 @@ def _parse(pattern):
 
 def _ends_seq(seq, pos, text, n, memo):
     cur = [pos]
-    last = len(seq) - 1
-    for idx, node in enumerate(seq):
+    for node in seq:
         nxt = []
         for ppos in cur:
             for e in _ends(node, ppos, text, n, memo):
                 if e not in nxt:
                     nxt.append(e)
-                    if idx == last:
-                        return nxt  # seul le premier bout compte
         cur = nxt
         if not cur:
             break
@@ -178,7 +175,8 @@ def _ends(node, pos, text, n, memo):
     elif kind == "s":
         r = [pos] if pos == 0 else []
     elif kind == "e":
-        r = [pos] if pos == n else []
+        # re : fin de texte, ou juste avant le \n final
+        r = [pos] if (pos == n or (pos == n - 1 and n > 0 and text[n - 1] == "\n")) else []
     elif kind == "star":
         r = _star_like(node[1], (pos,), text, n, memo)
     elif kind == "plus":
