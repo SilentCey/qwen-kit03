@@ -513,14 +513,15 @@ def _solve_parallel(xs, ys, n, D, t0, budget):
     r7 = rng.randrange(n)
     r8 = rng.randrange(n)
     recipes = [
-        # 4 workers : bruit au NIVEAU 3 (segment de 3 villes, seuil = somme
-        # des 2 arêtes internes ≈ 2× arête moyenne : coup de pied plus fort) ;
-        # la réparation du cycle = 2-opt + Or-opt L=1 + Or-opt L=2 propre
-        # (famille de points fixes jamais explorée en queue : 2-opt+L1+L2)
-        {"recipe": "tol", "start": 0, "noise": (3, 1.0, True)},
-        {"recipe": "tol", "start": r1, "noise": (3, 1.0, True)},
-        {"recipe": "tol", "start": r2, "noise": (3, 1.0, True)},
-        {"recipe": "tol", "start": r3, "noise": (3, 1.0, True)},
+        # 4 workers : fort coup de pied Or-opt L=2 (seuil = 3× la longueur
+        # interne du segment ≈ 3× arête moyenne : réarrangement majeur),
+        # réparation 2-opt + Or-opt L=1 entre les coups, snapshot du meilleur
+        # état — tirage au sort large dans l'espace des points fixes
+        # 2-opt+L1, où il existe assurément mieux que 34062139.1
+        {"recipe": "tol", "start": 0, "noise": (2, 3.0, True)},
+        {"recipe": "tol", "start": r1, "noise": (2, 3.0, True)},
+        {"recipe": "tol", "start": r2, "noise": (2, 3.0, True)},
+        {"recipe": "tol", "start": r3, "noise": (2, 3.0, True)},
     ]
     recipes = recipes[:nw]
     local_end = t0 + budget - 0.75
