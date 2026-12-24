@@ -419,6 +419,14 @@ def _worker_proc(conn, k):
             tour = _nn_tour(xs, ys, n, start, D, local_end)
             # bruit + snapshot du meilleur état (les transitoires comptent)
             tour = _noise_search(D, xs, ys, n, tour, local_end, task["noise"])
+        elif recipe == "tol2":
+            # deux trajectoires bruitées consécutives (départs A puis B) :
+            # le double de bassins explorés, snapshot du meilleur des deux
+            t1 = _nn_tour(xs, ys, n, start, D, local_end)
+            b1 = _noise_search(D, xs, ys, n, t1, local_end - 8.75, task["noise"])
+            t2 = _nn_tour(xs, ys, n, task["start2"], D, local_end)
+            b2 = _noise_search(D, xs, ys, n, t2, local_end, task["noise"])
+            tour = b1 if _tour_len_D(D, b1) <= _tour_len_D(D, b2) else b2
         elif recipe == "shuffle":
             tour = _nn_tour(xs, ys, n, start, D, local_end)
             _local_search(D, xs, ys, n, tour, local_end,
@@ -495,15 +503,18 @@ def _solve_parallel(xs, ys, n, D, t0, budget):
     r2 = rng.randrange(n)
     r3 = rng.randrange(n)
     r4 = rng.randrange(n)
+    r5 = rng.randrange(n)
+    r6 = rng.randrange(n)
+    r7 = rng.randrange(n)
+    r8 = rng.randrange(n)
     recipes = [
-        # 4 workers = recette try=3 exacte (bruit L=2, seuil = arête interne,
-        # variante simple) sur les 4 mêmes départs ; le snapshot du meilleur
-        # état ne peut que faire mieux (trajectoire identique, capture plus
-        # fine des transitoires).
-        {"recipe": "tol", "start": 0, "noise": (2, 1.0, True)},
-        {"recipe": "tol", "start": r1, "noise": (2, 1.0, True)},
-        {"recipe": "tol", "start": r2, "noise": (2, 1.0, True)},
-        {"recipe": "tol", "start": r3, "noise": (2, 1.0, True)},
+        # 4 workers bruités try=3 (L=2, seuil = arête interne, variante
+        # simple), snapshot du meilleur état ; nouveaux départs (r5..r8) :
+        # un jeu de bassins différent des tentatives précédentes
+        {"recipe": "tol", "start": r5, "noise": (2, 1.0, True)},
+        {"recipe": "tol", "start": r6, "noise": (2, 1.0, True)},
+        {"recipe": "tol", "start": r7, "noise": (2, 1.0, True)},
+        {"recipe": "tol", "start": r8, "noise": (2, 1.0, True)},
     ]
     recipes = recipes[:nw]
     local_end = t0 + budget - 0.75
