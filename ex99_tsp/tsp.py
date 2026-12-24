@@ -564,7 +564,7 @@ def _polish_child2(conn):
                         if L == 1:
                             moves.append((s1, y))
                         else:
-                            moves.append((s1, sL, y))
+                            moves.append(tuple(seg) + (y,))
                         X = t[-1:] + t[:-1]
                         RX = [D[x] for x in X]
                         break
@@ -604,7 +604,7 @@ def _merge_moves(D, n, tour, moves):
                 tour.insert(py, s)
                 pos = {c: i for i, c in enumerate(tour)}
                 applied += 1
-        else:
+        elif len(mv) == 3:
             s1, s2, y = mv
             p1 = pos.get(s1)
             py = pos.get(y)
@@ -630,6 +630,40 @@ def _merge_moves(D, n, tour, moves):
                 py = pos[y]
                 tour.insert(py, s1)
                 tour.insert(py + 1, s2)
+                pos = {c: i for i, c in enumerate(tour)}
+                applied += 1
+        else:
+            s1, s2, s3, y = mv
+            p1 = pos.get(s1)
+            py = pos.get(y)
+            if p1 is None or py is None or p1 == py:
+                continue
+            p2 = (p1 + 1) % n
+            p3 = (p2 + 1) % n
+            if tour[p2] != s2 or tour[p3] != s3:
+                continue
+            a = tour[(p1 - 1) % n]
+            b = tour[(p3 + 1) % n]
+            if y == s1 or y == s2 or y == s3 or a == s1 or a == s2 or a == s3:
+                continue
+            x = tour[(py - 1) % n]
+            if x == s1 or x == s2 or x == s3:
+                continue
+            if D[a][b] + D[x][s1] + D[s3][y] - D[a][s1] - D[s3][b] - D[x][y] < -1e-9:
+                if p1 + 3 <= n:
+                    del tour[p1:p1 + 3]
+                elif p1 + 3 == n + 1:
+                    del tour[p1:n]
+                    del tour[0]
+                else:
+                    del tour[p1]
+                    del tour[0]
+                    del tour[0]
+                pos = {c: i for i, c in enumerate(tour)}
+                py = pos[y]
+                tour.insert(py, s1)
+                tour.insert(py + 1, s2)
+                tour.insert(py + 2, s3)
                 pos = {c: i for i, c in enumerate(tour)}
                 applied += 1
     return applied
@@ -685,8 +719,10 @@ def _parent_polish(D, xs, ys, n, tour, deadline):
                     pass
                 pc.close()
             res = best
-    # — rounds L1 / L2 : fusion des moves par villes —
-    for L, rounds in ((1, 2), (2, 2)):
+    # — rounds L2 / L3 : fusion des moves par villes (L1 déjà LO à ce
+    # stade — l'état a été polissé L1 en entier dans les tentatives
+    # précédentes ; le budget va au relâchement L2/L3, jamais visité) —
+    for L, rounds in ((2, 1), (3, 2)):
         for _ in range(rounds):
             if time.monotonic() > deadline - 0.05:
                 return res
