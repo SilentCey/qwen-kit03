@@ -184,13 +184,15 @@ def _two_opt_pass(D, xs, ys, n, tour, deadline):
     return improved, False
 
 
-def _or_opt_pass(D, n, tour, L, deadline):
+def _or_opt_pass(D, n, tour, L, deadline, order=None):
     """Une passe Or-opt premier-améliorant : déplace le segment de longueur L
-    (et son inverse si L > 1) au meilleur endroit. Retourne (nb, coupé)."""
+    (et son inverse si L > 1) au meilleur endroit. `order` : ordre de balayage
+    des i (par défaut 0..n-1) — permet de soigner d'abord une zone précise.
+    Retourne (nb, coupé)."""
     t = tour
     improved = 0
     checks = 0
-    for i in range(n):
+    for i in (order if order is not None else range(n)):
         a = t[(i - 1) % n]
         b = t[(i + L) % n]
         rowa = D[a]
@@ -233,7 +235,7 @@ def _local_search(D, xs, ys, n, tour, deadline):
     """2-opt / Or-opt entrelacés jusqu'à convergence ou délai. Renvoie le
     meilleur état visité (snapshot) — un transitoire de la trajectoire (souvent
     meilleur que l'état final, coupé au milieu d'une passe bruit) n'est
-    jamais perdu ; les passes et leur ordre sont strictement inchangés."""
+    jamais perdu."""
     def _cur():
         s = 0.0
         if D is not None:
@@ -264,6 +266,56 @@ def _local_search(D, xs, ys, n, tour, deadline):
                 imp, cut = _two_opt_pass(D, xs, ys, n, tour, deadline)
             else:
                 imp, cut = _or_opt_pass(D, n, tour, L, deadline)
+            if imp > 0:
+                _snap()
+            moved += imp
+            if cut:
+                _snap()
+                return best
+            if imp > 0:
+                break
+        if moved == 0:
+            break
+    _snap()
+    return best
+
+
+def _ls_seq(D, xs, ys, n, tour, deadline, seq):
+    """Comme _local_search mais l'ordre des niveaux est donné par `seq`
+    (liste de (L, order) : L=0 → 2-opt, L=1..3 → Or-opt L ; order = ordre de
+    balayage des i). Sert aux queues « bruit » différentes : la convergence
+    reste 2-opt + L1, la queue change de niveau (L2/L3) ou de direction de
+    balayage. Mêmes passes, mêmes règles, snapshot inclus."""
+    def _cur():
+        s = 0.0
+        if D is not None:
+            for i in range(n):
+                s += D[tour[i]][tour[(i + 1) % n]]
+        else:
+            for i in range(n):
+                a = tour[i]
+                b = tour[(i + 1) % n]
+                s += math.hypot(xs[a] - xs[b], ys[a] - ys[b])
+        return s
+
+    best = tour[:]
+    bestL = _cur()
+
+    def _snap():
+        nonlocal best, bestL
+        cur = _cur()
+        if cur < bestL:
+            best = tour[:]
+            bestL = cur
+
+    moved = 0
+    while time.monotonic() < deadline:
+        moved = 0
+        for L, order in seq:
+            if L == 0:
+                imp, cut = _two_opt_pass(D, xs, ys, n, tour, deadline)
+            else:
+                imp, cut = _or_opt_pass(D, n, tour, L, deadline, order=order)
             if imp > 0:
                 _snap()
             moved += imp
@@ -341,11 +393,14 @@ def _is_perm(t, n):
 def _worker_proc(conn, k):
     """Worker : son tour NN (départ donné) + recherche locale, renvoie (longueur, tour)."""
     try:
-        start = _W["task"]
+        start, seq = _W["task"]
         D, xs, ys, n = _W["D"], _W["xs"], _W["ys"], _W["n"]
         local_end = _W["local_end"]
         tour = _nn_tour(xs, ys, n, start, D, local_end)
-        tour = _local_search(D, xs, ys, n, tour, local_end)
+        if seq is None:
+            tour = _local_search(D, xs, ys, n, tour, local_end)
+        else:
+            tour = _ls_seq(D, xs, ys, n, tour, local_end, seq)
         s = 0.0
         for i in range(n):
             s += D[tour[i]][tour[(i + 1) % n]]
@@ -368,6 +423,16 @@ def _solve_parallel(xs, ys, n, D, t0, budget):
         nw = min(nw, 2)
     rng = random.Random(_SEED)
     starts = [0] + [rng.randrange(n) for _ in range(nw - 1)]
+    # worker 0 : recette d'origine, inchangée (la trajectoire qui a trouvé
+    # 34062139.1) ; workers 1-3 : même convergence 2-opt + L1, queue « bruit »
+    # différente (niveau L3 à la place de L2, ou L2 balayé en sens inverse) —
+    # chacun explore un autre bassin post-bruit, snapshot du meilleur état
+    rev = range(n - 1, -1, -1)
+    tasks = [(0, None),
+             (starts[1], [(0, None), (1, None), (3, None)]),
+             (starts[2], [(0, None), (1, None), (2, rev)]),
+             (starts[3], [(0, None), (1, None), (3, rev)])]
+    tasks = tasks[:nw]
     local_end = t0 + budget - 0.75
 
     _W["D"] = D
@@ -379,7 +444,7 @@ def _solve_parallel(xs, ys, n, D, t0, budget):
     procs = []
     for k in range(nw):
         parent_conn, child_conn = mp.Pipe()
-        _W["task"] = starts[k]
+        _W["task"] = tasks[k]
         p = mp.Process(target=_worker_proc, args=(child_conn, k))
         p.start()
         procs.append((k, parent_conn, p))
@@ -438,15 +503,16 @@ def solve(points, time_limit):
             tour = _solve_parallel(xs, ys, n, D, t0, budget)
             if tour is not None and _is_perm(tour, n):
                 # réparation parent du meilleur tour : l'état renvoyé par un
-                # worker est souvent brut (coupé au milieu d'une passe bruit) —
-                # le parent a ~2 s de marge : passe 2-opt (l'état est déjà un
-                # LO 2-opt la plupart du temps, c'est un no-op) puis passe
-                # Or-opt L=1 premier-améliorant coupée au délai (~28 % de la
-                # passe : la couverture j continue soigne les premières i à
-                # fond). Tout est monotone (seuls les Δ < 0 sont acceptés)
+                # worker est brut (coupé au milieu d'une passe bruit) — le
+                # parent a ~2 s de marge : passe 2-opt (l'état peut avoir du
+                # relâchement 2-opt non visité par la passe bruit coupée) puis
+                # passe Or-opt L=1 premier-améliorant en ORDRE INVERSE des i
+                # (le relâchement Or-opt se concentre dans la queue du balayage
+                # bruit, jamais revisitée — le scan inverse la soigne en
+                # premier). Tout est monotone (seuls les Δ < 0 sont acceptés)
                 pdl = t0 + float(time_limit) - 0.5
-                _two_opt_pass(D, xs, ys, n, tour, pdl)
-                _or_opt_pass(D, n, tour, 1, pdl)
+                _two_opt_pass(D, xs, ys, n, tour, pdl - 1.1)
+                _or_opt_pass(D, n, tour, 1, pdl, order=range(n - 1, -1, -1))
                 if _is_perm(tour, n):
                     return tour
         except Exception:
