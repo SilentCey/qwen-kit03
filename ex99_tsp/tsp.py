@@ -437,7 +437,14 @@ def solve(points, time_limit):
         try:
             tour = _solve_parallel(xs, ys, n, D, t0, budget)
             if tour is not None and _is_perm(tour, n):
-                return tour
+                # réparation parent du meilleur tour : l'état renvoyé par un
+                # worker est souvent brut (coupé au milieu d'une passe bruit,
+                # sans la réparation 2-opt+Or-opt qui suivrait côté worker) —
+                # le parent a ~2 s de marge et sa passe 2-opt est déterministe
+                pdl = t0 + float(time_limit) - 0.5
+                _two_opt_pass(D, xs, ys, n, tour, pdl)
+                if _is_perm(tour, n):
+                    return tour
         except Exception:
             pass
 
