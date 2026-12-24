@@ -187,10 +187,13 @@ def _two_opt_pass(D, xs, ys, n, tour, deadline, order=None):
     return improved, False
 
 
-def _or_opt_pass(D, n, tour, L, deadline, tol=-1e-9):
+def _or_opt_pass(D, n, tour, L, deadline, tol=-1e-9, noise_scale=0.0):
     """Une passe Or-opt premier-améliorant : déplace le segment de longueur L
     (et son inverse si L > 1) au meilleur endroit. `tol` > 0 accepte aussi des
     détériorations inférieures à `tol` (mode « bruit contrôlé » du polissage).
+    `noise_scale` > 0 : seuil dynamique = `noise_scale` × la longueur interne
+    du segment (distance des villes déplacées entre elles) — chaque move a
+    alors droit à sa propre marge (forte perturbation, réparation ensuite).
 
     Le segment voyage en bloc : seules 3 arêtes sont remplacées
     — (a,s1), (sL,b) et (x,y) par (a,b), (x,f), (g,y) — les arêtes internes
@@ -210,6 +213,13 @@ def _or_opt_pass(D, n, tour, L, deadline, tol=-1e-9):
         s1 = seg[0]
         sL = seg[-1]
         const = rowa[b] - rowa[s1] - D[sL][b]
+        if noise_scale > 0:
+            seglen = 0.0
+            for k in range(L - 1):
+                seglen += D[seg[k]][seg[k + 1]]
+            limit = noise_scale * seglen
+        else:
+            limit = tol
         variants = ((s1, sL), (sL, s1)) if L > 1 else ((s1, sL),)
         for j in range(n):
             checks += 1
@@ -223,7 +233,7 @@ def _or_opt_pass(D, n, tour, L, deadline, tol=-1e-9):
             rowx = D[x]
             applied = False
             for rev, (f, g) in enumerate(variants):
-                if const + rowx[f] + D[g][y] - rowx[y] < tol:
+                if const + rowx[f] + D[g][y] - rowx[y] < limit:
                     if i + L <= n:
                         del t[i:i + L]
                         pos = j - L if j >= i else j
@@ -242,19 +252,20 @@ def _or_opt_pass(D, n, tour, L, deadline, tol=-1e-9):
 
 
 def _local_search(D, xs, ys, n, tour, deadline, shuffle2opt=False, rng=None,
-                  tol_factor=0.0):
+                  noise=None):
     """2-opt / Or-opt entrelacés jusqu'à convergence ou délai.
     `shuffle2opt` : ordre de i mélangé à chaque passe 2-opt (autre trajet de
     premier-améliorant, même point fixe final).
-    `tol_factor` > 0 : ajoute un niveau de « bruit » — passe Or-opt L=2 qui
-    accepte des détériorations jusqu'à `tol_factor` × l'arête moyenne — qui
-    relance l'exploration de bassins pendant que les autres niveaux le
-    réparent ; la boucle ne converge plus, elle travaille jusqu'au délai."""
+    `noise` = (L, scale) : ajoute un niveau de « bruit » — passe Or-opt de
+    segment L dont le seuil est `scale` × la longueur interne du segment
+    (forte perturbation) ; les autres niveaux le réparent, la boucle ne
+    converge plus et travaille jusqu'au délai."""
     moved = 0
     while time.monotonic() < deadline:
         moved = 0
         if D is not None:
-            levels = (0, 1, 2, 3, 9) if tol_factor > 0 else (0, 1, 2, 3)
+            nL, nscale = noise if noise is not None else (0, 0.0)
+            levels = (0, 1, 2, 3, 9) if nL else (0, 1, 2, 3)
         else:
             levels = (0,)
         for L in levels:
@@ -262,8 +273,7 @@ def _local_search(D, xs, ys, n, tour, deadline, shuffle2opt=False, rng=None,
                 order = rng.sample(range(n - 1), n - 1) if (shuffle2opt and rng is not None) else None
                 imp, cut = _two_opt_pass(D, xs, ys, n, tour, deadline, order)
             elif L == 9:
-                tol = tol_factor * _tour_len_D(D, tour) / n
-                imp, cut = _or_opt_pass(D, n, tour, 2, deadline, tol=tol)
+                imp, cut = _or_opt_pass(D, n, tour, nL, deadline, noise_scale=nscale)
             else:
                 imp, cut = _or_opt_pass(D, n, tour, L, deadline)
             moved += imp
@@ -400,8 +410,8 @@ def _worker_proc(conn, k):
             _local_search(D, xs, ys, n, tour, local_end)
         elif recipe == "tol":
             tour = _nn_tour(xs, ys, n, start, D, local_end)
-            # bruit tolérant (niveau 9) intégré à la boucle de niveaux
-            _local_search(D, xs, ys, n, tour, local_end, tol_factor=0.9)
+            # bruit (niveau 9) intégré à la boucle de niveaux
+            _local_search(D, xs, ys, n, tour, local_end, noise=task["noise"])
         elif recipe == "shuffle":
             tour = _nn_tour(xs, ys, n, start, D, local_end)
             _local_search(D, xs, ys, n, tour, local_end,
@@ -439,10 +449,13 @@ def _solve_parallel(xs, ys, n, D, t0, budget):
     r3 = rng.randrange(n)
     r4 = rng.randrange(n)
     recipes = [
-        {"recipe": "std", "start": 0},
-        {"recipe": "shuffle", "start": r2},
-        {"recipe": "tol", "start": r1},
-        {"recipe": "dual", "start": r3, "start2": r4},
+        # 4 workers « bruit » (émulation de la version try=3, la meilleure)
+        # avec des intensités différentes : L=2 × 1.0 (try=3), L=2 × 1.5,
+        # L=2 × 0.6, L=3 × 1.0
+        {"recipe": "tol", "start": 0, "noise": (2, 1.0)},
+        {"recipe": "tol", "start": r1, "noise": (2, 1.5)},
+        {"recipe": "tol", "start": r2, "noise": (2, 0.6)},
+        {"recipe": "tol", "start": r3, "noise": (3, 1.0)},
     ]
     recipes = recipes[:nw]
     local_end = t0 + budget - 0.75
